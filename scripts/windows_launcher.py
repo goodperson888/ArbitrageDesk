@@ -30,7 +30,13 @@ def prepare(root):
 
 def read_state(root):
     try:
-        return json.loads((root / '.run/windows-services.json').read_text(encoding='utf-8'))
+        state = json.loads((root / '.run/windows-services.json').read_text(encoding='utf-8'))
+        if (not isinstance(state, dict) or not isinstance(state.get('run_id'), str) or
+                not state['run_id'] or not isinstance(state.get('services'), list) or
+                any(not isinstance(item, dict) for item in state['services']) or
+                not isinstance(state.get('supervisor'), dict)):
+            return {}
+        return state
     except (OSError, ValueError):
         return {}
 
@@ -61,8 +67,21 @@ def owned_process(record, root):
         else:
             valid = False
         return process if valid else None
-    except (psutil.Error, OSError, KeyError, TypeError):
+    except (psutil.Error, OSError, KeyError, TypeError, ValueError):
         return None
+
+
+def occupied_service_ports(ports=(5001, 5002)):
+    occupied = []
+    for port in ports:
+        try:
+            with socket.socket() as probe:
+                if os.name == 'nt':
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                probe.bind(('127.0.0.1', port))
+        except OSError:
+            occupied.append(port)
+    return occupied
 
 
 def terminate_services(root, state):
@@ -95,21 +114,29 @@ def terminate_services(root, state):
 
 
 def stop(root):
+    (root / 'data').mkdir(parents=True, exist_ok=True)
+    (root / 'data/STOP_EXECUTION').touch()
     state = read_state(root)
     if not state:
-        print('没有 Windows 启动记录。')
-        return 0
-    (root / 'data/STOP_EXECUTION').touch()
+        occupied = occupied_service_ports()
+        print('没有有效启动记录，已保留停止标志。')
+        if occupied:
+            print('端口仍被占用：' + '、'.join(map(str, occupied)) + '；未确认全停，请核对启动窗口。')
+        return 1 if occupied else 0
     request = root / '.run/windows-stop.request'
     request.write_text(state['run_id'], encoding='utf-8')
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline and owned_process(state['supervisor'], root):
         time.sleep(.2)
     if owned_process(state['supervisor'], root):
-        print('服务仍在结束中，请查看 logs/windows-launcher.log。')
+        print('服务仍在结束中，请检查启动窗口及 logs/windows-web.log、windows-api.log。')
         return 1
     # Recover only recorded, identity-verified descendants if the supervisor died.
     stopped = terminate_services(root, state)
+    occupied = occupied_service_ports()
+    if occupied:
+        print('端口仍被占用：' + '、'.join(map(str, occupied)) + '；未确认全停，请核对启动窗口。')
+        return 1
     print('已停止服务；停止不代表平仓。' if stopped else '仍有服务未退出，请检查日志。')
     return 0 if stopped else 1
 

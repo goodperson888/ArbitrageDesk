@@ -8,6 +8,10 @@ from src.common.live_feed import SocketFeed
 
 
 class LighterAccountFeed(SocketFeed):
+    # Account notifications are naturally quiet between changes. A verified
+    # transport Pong keeps the socket alive without inventing account updates.
+    receive_control_frames = True
+
     def __init__(self, account_index, ws_url, proxy_url=None):
         super().__init__(ws_url, proxy_url)
         self.account_index = int(account_index)

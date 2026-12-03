@@ -19,7 +19,7 @@ SCOPES = {
     'quick': ('test_test_runner.py', 'test_sizing.py', 'test_hedge_safety.py',
               'test_channel_strategy.py', 'test_market_data.py'),
     'frontend': ('test_*.js',),
-    'web': ('test_*.js', 'test_web.py', 'test_operations.py',
+    'web': ('test_*.js', 'test_web.py', 'test_operations.py', 'test_diagnostics.py', 'test_config_transfer.py', 'test_position_transfer.py',
             'test_execution_console.py', 'test_position_monitor_web.py',
             'test_strategy_preview.py', 'test_pair_preview.py'),
     'strategy': ('test_channel*.py', 'test_target_return.py', 'test_shared_reversion.py',
@@ -36,7 +36,11 @@ SCOPES = {
                 'test_execution_book.py', 'test_manual_events.py',
                 'test_rollback_explanation.py'),
     'services': ('test_service_shutdown.py', 'test_reload_web.py',
-                 'test_reset_stop.py', 'test_browser_launcher.py'),
+                 'test_reset_stop.py', 'test_browser_launcher.py', 'test_platform_support.py',
+                 'test_maintenance.py', 'test_release_info.py'),
+    'delivery': ('test_platform_support.py', 'test_config_transfer.py', 'test_position_transfer.py',
+                 'test_transfer_timezones.py', 'test_diagnostics.py', 'test_maintenance.py',
+                 'test_release_info.py', 'test_read_gateway.py', 'test_proxy_read_recovery.py'),
     'full': ('test_*.py', 'test_*.js'),
 }
 
@@ -93,7 +97,10 @@ def run_python(files):
     # Service/CLI tests may exercise real startup hooks. An offline regression
     # must never calibrate mock exchange timestamps against live NTP servers.
     # Clock tests inject their own independent QuoteClock instances instead.
-    with patch('src.common.quote_clock.quote_clock.start'):
+    # Diagnostics tests explicitly persist to their fixtures; a real daemon
+    # must not race TemporaryDirectory cleanup in unrelated offline tests.
+    with patch('src.common.quote_clock.quote_clock.start'), \
+            patch('src.common.request_stats._start_writer'):
         result = unittest.TextTestRunner(verbosity=1, resultclass=TimedResult).run(suite)
     return {'passed': result.wasSuccessful(), 'count': result.testsRun,
             'failures': len(result.failures), 'errors': len(result.errors),

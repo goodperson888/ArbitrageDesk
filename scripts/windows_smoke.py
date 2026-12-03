@@ -35,7 +35,13 @@ def main():
         from src.api_v2.app import app as api
         from src.variational.quote_bridge import QuoteBridge
         from src.common.platform_support import execution_python
+        from src.common.release_info import release_info
+        from scripts.build_windows import verify
+        from src.web.config_transfer import collect, seal, open_backup
+        from src.common.maintenance import Maintenance
         import lighter
+        info = verify(root)
+        assert release_info(root)['version'] == info['version']
         QuoteBridge(root / 'data/windows-smoke-token')
         assert execution_python(root).is_file()
         assert ConfigLoader(root / 'config/config.example.yaml').get('strategy.mode') == 'monitor'
@@ -48,7 +54,7 @@ def main():
         library = Path(lighter.__file__).parent / 'signers/lighter-signer-windows-amd64.dll'
         if sys.platform == 'win32':
             ctypes.CDLL(str(library))
-    print('Portable imports, template, bridge token and Windows signer DLL passed offline.')
+    print('Portable imports, template, migration, maintenance, release checksums and Windows signer DLL passed offline.')
 
 
 if __name__ == '__main__':

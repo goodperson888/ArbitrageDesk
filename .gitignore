@@ -98,3 +98,4 @@ dmypy.json
 # Local editor and browser diagnostics
 .trae/
 .playwright-mcp/
+*.arbbackup

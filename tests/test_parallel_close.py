@@ -69,6 +69,7 @@ class ParallelCloseTests(unittest.TestCase):
         self.addCleanup(self.s.close_diagnostics.writer.flush, 1)
 
     def test_both_intents_are_durable_and_transports_start_before_either_returns(self):
+        approved = self.s._allocate_exit_profit_room(self.s._single_exit_estimate(self.p))
         barrier = threading.Barrier(2)
         def sent():
             saved = json.loads(Path(self.config['state_path']).read_text())['positions'][0]
@@ -78,10 +79,10 @@ class ParallelCloseTests(unittest.TestCase):
             barrier.wait(timeout=1)
         self.a.on_close = self.b.on_close = sent
         self.assertTrue(self.s.close_position(self.p, '价差收敛'))
-        for trader in (self.a, self.b):
+        for name, trader in (('variational', self.a), ('lighter', self.b)):
             self.assertEqual(len(trader.calls), 1)
             self.assertTrue(trader.calls[0]['reduce_only'])
-            self.assertEqual(trader.calls[0]['slippage_bps'], 2)
+            self.assertEqual(trader.calls[0]['slippage_bps'], approved['legs'][name]['slippage_bps'])
 
     def test_exception_in_one_leg_does_not_lose_other_confirmed_close(self):
         self.a.responses = [TimeoutError('unknown submission')]
@@ -105,6 +106,7 @@ class ParallelCloseTests(unittest.TestCase):
         self.assertNotEqual(self.b.calls[0]['client_order_id'], self.b.calls[1]['client_order_id'])
 
     def test_only_residual_uses_adapter_refresh_hook_and_paired_close_keeps_approved_quote(self):
+        approved = self.s._allocate_exit_profit_room(self.s._single_exit_estimate(self.p))
         refreshed = []
         def close_from_quote(symbol, side, size, **kwargs):
             refreshed.append(dict(symbol=symbol, side=side, size=size, **kwargs))
@@ -117,7 +119,8 @@ class ParallelCloseTests(unittest.TestCase):
         self.assertEqual((refreshed[0]['symbol'], refreshed[0]['side'], refreshed[0]['size']), ('PUMP', 'buy', 2))
         self.assertTrue(refreshed[0]['reduce_only'])
         self.assertEqual(refreshed[0]['slippage_bps'], 7)
-        self.assertEqual(self.b.calls[0]['slippage_bps'], 2, 'first paired exit keeps the approved protection')
+        self.assertEqual(self.b.calls[0]['slippage_bps'], approved['legs']['lighter']['slippage_bps'],
+                         'first paired exit keeps the approved protection')
 
     def test_retry_account_read_overlaps_peer_receipt_but_does_not_send_early(self):
         account_read = threading.Event()

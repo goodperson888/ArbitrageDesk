@@ -88,7 +88,7 @@ def smaller_book_quantities(books, quantity, size_decimals, limit=5):
 
 def allocate(v_quote, book, cap_usdc, size_decimals, min_bps, max_bps,
              slippage_bps=0, lighter_fee_bps=None, max_quantity=None, edge_model=None,
-             direction_quantity_limits=None):
+             direction_quantity_limits=None, hedge_buy_slippage_bps=0):
     cap = decimal(cap_usdc, True)
     if type(size_decimals) is not int or not 0 <= size_decimals <= 12:
         raise ValueError('数量精度尚未确认')
@@ -97,6 +97,12 @@ def allocate(v_quote, book, cap_usdc, size_decimals, min_bps, max_bps,
     vf, lf = decimal(v_quote['fee_bps']) / 10000, decimal(lighter_fee_bps) / 10000
     if not (0 <= low <= high and 0 <= vf < 1 and 0 <= lf < 1):
         raise ValueError('费用或阈值无效')
+    try:
+        hedge_buy_slip = decimal(hedge_buy_slippage_bps) / 10000
+    except (ArithmeticError, ValueError, TypeError) as exc:
+        raise ValueError('对冲价格保护无效') from exc
+    if not 0 <= hedge_buy_slip <= Decimal('.01'):
+        raise ValueError('对冲价格保护无效')
 
     def leg_slippage(direction, side):
         if isinstance(slippage_bps, dict):
@@ -117,6 +123,12 @@ def allocate(v_quote, book, cap_usdc, size_decimals, min_bps, max_bps,
                            if direction_quantity_limits is not None else q_limit)
         buy_slip = leg_slippage(direction, 'buy')
         sell_slip = leg_slippage(direction, 'sell')
+        def amount_price(price):
+            protected = max(vp, price) * (1 + buy_slip)
+            # A second-leg buy may consume the existing hard price limit
+            # after the first fill. Reserve quantity headroom for that limit,
+            # without charging it again in the expected return calculation.
+            return max(protected, price * (1 + hedge_buy_slip)) if side == 'asks' else protected
         levels = [(decimal(x['price'], True), decimal(x['size'])) for x in book.get(side, [])]
         if any(size < 0 for _, size in levels):
             raise ValueError('盘口数量无效')
@@ -137,7 +149,7 @@ def allocate(v_quote, book, cap_usdc, size_decimals, min_bps, max_bps,
             if margin <= 0 or margin < low:
                 break  # Do not consume a marginal level below the target.
             # Cap each entire leg at its worst observed price + protection budget.
-            capacity = min(direction_limit, cap / (max(vp, price) * (1 + buy_slip)))
+            capacity = min(direction_limit, cap / amount_price(price))
             take = min(size, max(Decimal(0), capacity - total))
             total += take
             cost += take * price
@@ -173,7 +185,7 @@ def allocate(v_quote, book, cap_usdc, size_decimals, min_bps, max_bps,
                       'quantity': float(quantity), 'variational_price': float(vp),
                       'lighter_vwap': float(vwap), 'lighter_worst_price': float(worst),
                       'variational_notional': float(quantity * vp), 'lighter_notional': float(cost),
-                      'protected_notional': float(quantity * max(vp, worst) * (1 + buy_slip)),
+                      'protected_notional': float(quantity * amount_price(worst)),
                       'buy_slippage_bps': float(buy_slip * 10000),
                       'sell_slippage_bps': float(sell_slip * 10000),
                       'slippage_per_leg_bps': float(max(buy_slip, sell_slip) * 10000),

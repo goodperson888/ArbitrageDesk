@@ -11,11 +11,13 @@ from src.common.market_data import utc_now
 
 _execution_context = ContextVar('trade_history_execution_context', default=None)
 _event_buffer = ContextVar('trade_history_event_buffer', default=None)
+_diagnostic_batch = ContextVar('trade_history_diagnostic_batch', default=None)
 _logger = logging.getLogger(__name__)
 # Only observations with no effect on exposure or order recovery may be lost.
 OPTIONAL_DIAGNOSTIC_EVENTS = frozenset((
     'position_reconcile_failed', 'entry_wait_monitor_failed',
     'stage_started', 'stage_completed', 'stage_failed', 'quote_evaluation', 'blocked'))
+BATCHED_DIAGNOSTIC_EVENTS = frozenset(('stage_completed', 'quote_evaluation'))
 
 FIELDS = {'symbol', 'direction', 'quantity', 'cap_usdc', 'reason', 'position_id',
           'target_leverage', 'effective_leverages', 'leverage_setting_sources',
@@ -34,6 +36,7 @@ FIELDS = {'symbol', 'direction', 'quantity', 'cap_usdc', 'reason', 'position_id'
           'projected_net_edge_usdc', 'projected_net_edge_bps', 'minimum_net_bps', 'minimum_profit_usdc',
           'first_submit_ms', 'first_receipt_processing_ms',
           'first_receipt_to_second_quote_ms', 'second_quote_ms',
+          'first_fill_save_ms', 'second_quote_read_ms', 'second_quote_resume_ms',
           'second_decision_ms', 'second_submit_ms',
           'first_receipt_to_second_send_ms',
           'entry_reserve_bps', 'base_min_edge_bps', 'reason_code', 'constraint_failures',
@@ -42,11 +45,14 @@ FIELDS = {'symbol', 'direction', 'quantity', 'cap_usdc', 'reason', 'position_id'
           'edge_basis', 'opening_edge_bps', 'target_context', 'target_projection', 'target_entry_net_bps',
           'remaining_venue', 'combined_pnl_usdc', 'pnl_bps'}
 FIELDS.add('preparation')
+FIELDS.update(('platform_status', 'account_check_ms', 'account_check_source'))
 FIELDS.update(('requested_quantity', 'book_utilization_percent', 'paired_depth_quantity', 'depth_quantity_limit'))
 FIELDS.update(('raw_status', 'time_in_force', 'limit_price', 'platform_reason_code',
                'platform_reason', 'platform_reason_reported', 'evidence_source'))
 FIELDS.update(('receipt_source', 'receipt_path', 'receipt_lookup_ms',
                'receipt_ws_ready', 'receipt_rest_started', 'receipt_ws_grace_ms'))
+FIELDS.update(('quote_evidence', 'unwind_preparation_ms', 'unwind_account_read_ms', 'unwind_read_resume_ms'))
+FIELDS.add('capital_requirements')
 
 
 class TradeHistory:
@@ -96,9 +102,48 @@ class TradeHistory:
         if buffer is not None and buffer[0] == self.path:
             buffer[1].append(row)
             return
+        batch = _diagnostic_batch.get()
+        if batch is not None and batch[0] == self.path:
+            with batch[2]:
+                if event in BATCHED_DIAGNOSTIC_EVENTS:
+                    batch[1].append(row)
+                    return
+                # Preserve event order and commit trade evidence immediately.
+                # Several preceding calculations share this one transaction.
+                rows = batch[1][:] + [row]
+                batch[1].clear()
+                return self._append_batch(rows)
         if event in OPTIONAL_DIAGNOSTIC_EVENTS:
             return self._append_observations([row], initialize=True)
         self._append_rows([row])
+
+    def _append_batch(self, rows):
+        if rows and all(row[1] in OPTIONAL_DIAGNOSTIC_EVENTS for row in rows):
+            return self._append_observations(rows, initialize=True)
+        return self._append_rows(rows)
+
+    @contextmanager
+    def batch_diagnostics(self):
+        """Batch calculation logs, never delay an intent, receipt or failure.
+
+        The lock is shared by copied quote/transport contexts. Stage starts
+        remain visible during slow I/O; no background writer owns trade data.
+        """
+        previous = _diagnostic_batch.get()
+        if previous is not None and previous[0] == self.path:
+            yield
+            return
+        batch = (self.path, [], threading.RLock())
+        token = _diagnostic_batch.set(batch)
+        try:
+            yield
+        finally:
+            _diagnostic_batch.reset(token)
+            with batch[2]:
+                rows = batch[1][:]
+                batch[1].clear()
+                if rows:
+                    self._append_batch(rows)
 
     def append_diagnostic(self, event, **fields):
         """Try once without waiting for SQLite; never used for trade evidence.

@@ -15,7 +15,39 @@ def for_position(method):
     return call
 
 
+def for_entry(method):
+    @wraps(method)
+    def call(self, opportunity, *args, **kwargs):
+        with self.entry_route(opportunity):
+            return method(self, opportunity, *args, **kwargs)
+    return call
+
+
 class PositionRoutesMixin:
+    @property
+    def _active_route_index(self):
+        scope = _route.get()
+        if scope is not None and scope[0] is self and len(scope) > 2:
+            return scope[2]
+        return getattr(self, '_base_route_index', 0)
+
+    @_active_route_index.setter
+    def _active_route_index(self, value):
+        self._base_route_index = value
+
+    @contextmanager
+    def entry_route(self, opportunity):
+        index = getattr(opportunity, 'route_index', None)
+        if index is None:
+            index = self._active_route_index
+        pair = (self._route_trader_pairs[index] if self._route_trader_pairs else
+                (self.variational_trader, self.lighter_trader))
+        token = _route.set((self, tuple(pair), index))
+        try:
+            yield
+        finally:
+            _route.reset(token)
+
     def _scoped_trader(self, index):
         scope = _route.get()
         if scope is not None and scope[0] is self:

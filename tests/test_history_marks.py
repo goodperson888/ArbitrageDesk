@@ -11,6 +11,23 @@ from src.strategy.arbitrage_strategy import ArbitrageStrategy, Position
 
 
 class HistoryMarksTests(unittest.TestCase):
+    def test_saved_entry_projection_is_exposed_as_independent_readonly_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marks = HistoryMarks(fetch=lambda venue, symbol: [], now=lambda: 1800000000)
+            view = ArbitrageStrategy({'state_path': str(Path(directory)/'state.json')},
+                HistoryMarkAdapter('lighter', marks), HistoryMarkAdapter('arcus', marks))
+            projection = {'exit_credit_per_unit': .07, 'funding_cost_per_unit': 0}
+            p = Position('GME', 'short', 'buy', 1, 1, 100, 99, datetime.now(),
+                         entry_size_variational=1, entry_size_lighter=1, entry_target_projection=projection)
+            opened = view._position_mark(p, read_market=False)
+            self.assertEqual(opened['entry_target_projection'], projection)
+            opened['entry_target_projection']['exit_credit_per_unit'] = 999
+            self.assertEqual(p.entry_target_projection['exit_credit_per_unit'], .07)
+            p.status = 'closed'
+            p.variational_size = p.lighter_size = 0
+            closed = view._closed_position_row(p)
+            self.assertEqual(closed['entry_target_projection'], projection)
+
     def setUp(self):
         self.now = 1800000000.0
         self.calls = 0
@@ -132,6 +149,7 @@ class HistoryMarksTests(unittest.TestCase):
             self.now += 3
             marked = view._position_mark(position)
             self.assertEqual(marked['mark_status'], 'live')
+            self.assertEqual(marked['entry_fees_usdc'], .1)
             self.assertAlmostEqual(marked['unrealized_pnl_usdc'], 3.9)
             self.assertAlmostEqual(marked['current_spread_bps'], (103-100)/103*10000)
             self.assertIn('未扣未来平仓', marked['mark_note'])

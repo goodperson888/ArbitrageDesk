@@ -82,7 +82,7 @@ context.renderForTest({running:true,mode:'continuous_monitor',venues:['lighter',
         entry_scan:{cached_scan:{updated_at:'2026-11-16T11:54:36Z'}},
         positions:[{symbol:'GME',account_status:'pending',account_errors:['PoolTimeout']}]}});
 assert.match(node('execution-live-title').textContent,/新开仓暂停.*持仓核验受阻/);
-assert.match(node('execution-live-detail').title,/GME.*后台重试.*自动继续扫描.*PoolTimeout/);
+assert.match(node('execution-live-detail').title,/PoolTimeout.*GME.*后台重试.*自动继续扫描/);
 assert.doesNotMatch(node('execution-live-detail').title,/121 秒|尚未下单/);
 assert.match(node('execution-live-time').textContent,/监控更新.*最近扫描/);
 context.renderForTest({running:true,mode:'continuous_monitor',venues:['lighter','arcus'],
@@ -92,7 +92,25 @@ context.renderForTest({running:true,mode:'continuous_monitor',venues:['lighter',
             last_success_at:new Date().toISOString(),reading:false,retry_in_seconds:1.4}}}},
             {symbol:'WLFI',account_status:'pending'}]}});
 assert.match(node('execution-live-detail').title,/受影响持仓：GME、WLFI/);
-assert.match(node('execution-live-detail').title,/Arcus.*PoolTimeout.*已持续 31 秒.*账户最近成功.*2 秒后重试/);
+assert.match(node('execution-live-detail').title,/Arcus.*PoolTimeout.*2 秒后重试.*已持续 31 秒.*账户最近成功/);
+assert.match(node('execution-live-title').textContent,/Arcus.*账户读取超时/);
+const challenged={venue:'lighter',account:{status:'pending',
+    error:'平台网关要求验证码验证，暂停只读请求，等待平台恢复或完成验证',retry_in_seconds:25}};
+context.renderForTest({running:true,mode:'continuous_monitor',venues:['lighter','arcus'],
+    position_monitor:{entry_paused:true,heartbeat_stale:false,
+        positions:[{symbol:'GME',account_status:'pending',legs:{first:challenged}},
+            {symbol:'WLFI',account_status:'pending',legs:{first:challenged}}]}});
+assert.match(node('execution-live-title').textContent,/Lighter 主网.*验证码拦截/);
+assert.match(node('execution-live-detail').textContent,/^Lighter 主网：平台网关要求验证码/);
+assert.match(node('execution-live-detail').title,/25 秒后重试.*受影响持仓：GME、WLFI/);
+assert.equal((node('execution-live-detail').title.match(/平台网关要求验证码/g)||[]).length,1);
+context.renderForTest({running:true,mode:'continuous_monitor',venues:['lighter','arcus'],
+    position_monitor:{entry_paused:true,heartbeat_stale:false,positions:[
+        {symbol:'GME',account_status:'pending',legs:{first:{venue:'lighter',account:{status:'pending'}}}},
+        {symbol:'BMNR',account_status:'pending',legs:{second:{venue:'arcus',account:{status:'pending',
+            error:'接口限流 HTTP 429；暂停 REST 请求 40 秒',retry_in_seconds:40}}}}]}});
+assert.match(node('execution-live-title').textContent,/Arcus.*接口限流/);
+assert.match(node('execution-live-detail').title,/^Arcus：接口限流 HTTP 429.*40 秒后重试/);
 context.renderForTest({running:true,mode:'continuous_monitor',venues:['lighter','arcus'],
     position_monitor:{entry_paused:true,heartbeat_stale:false,
         entry_pause_reason:'GME 持仓监控待核验，暂停新开仓；后台重试中',

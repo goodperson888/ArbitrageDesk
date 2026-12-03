@@ -140,6 +140,22 @@ class ManualCloseTests(unittest.TestCase):
         self.assertEqual(peer.status, 'open')
         self.assertEqual((peer.variational_size, peer.lighter_size), (2,2))
 
+    def test_two_manual_groups_overlap_and_each_request_is_consumed_once(self):
+        peer = copy.deepcopy(self.position)
+        peer.id, peer.symbol = 'second-group', 'ETH'
+        self.strategy.positions.append(peer)
+        self.a.qty = self.b.qty = 4
+        self.strategy._save()
+        self.assertTrue(self.request()['success'])
+        self.assertTrue(self.request(position_id=peer.id, symbol='ETH')['success'])
+        barrier = threading.Barrier(4)
+        self.a.on_close = self.b.on_close = lambda: barrier.wait(timeout=2)
+        self.assertTrue(self.control.poll())
+        self.assertEqual([p.status for p in (self.position, peer)], ['closed', 'closed'])
+        self.assertEqual([p.manual_close['state'] for p in (self.position, peer)], ['closed', 'closed'])
+        self.control.poll()
+        self.assertEqual(len(self.a.calls+self.b.calls), 4)
+
     def test_waits_for_accounts_then_can_close_during_graceful_stop(self):
         self.console.stop_path.touch()
         self.request()
@@ -149,6 +165,18 @@ class ManualCloseTests(unittest.TestCase):
         self.control.poll(account_ready=True)
         self.assertEqual(self.position.status, 'closed')
         self.assertTrue(self.console.stop_path.exists())
+
+    def test_per_position_readiness_waits_then_executes_without_global_permission(self):
+        self.request()
+        checked = []
+        def ready(position):
+            checked.append(position.id)
+            return False
+        self.control.poll(account_ready=ready)
+        self.assertEqual(self.a.calls + self.b.calls, [])
+        self.assertEqual(checked, [self.position.id])
+        self.control.poll(account_ready=lambda p: p.id == self.position.id)
+        self.assertEqual(self.position.status, 'closed')
 
     def test_unknown_receipt_collects_peer_and_cannot_be_resent(self):
         self.a.responses = [TimeoutError('unknown')]

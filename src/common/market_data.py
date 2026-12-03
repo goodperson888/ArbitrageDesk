@@ -10,6 +10,7 @@ import httpx
 import requests
 from urllib.parse import urlsplit
 from src.common.rate_limit import RateLimitGate
+from src.common.read_gateway import ReadGateway
 from src.common.quote_clock import quote_clock, QuoteClockUnavailable
 
 
@@ -124,8 +125,9 @@ class PublicClient:
         self._lock = threading.RLock()
         self._key_locks = tuple(threading.RLock() for _ in range(32))
         self.rate_limit = RateLimitGate(self.base_url)
+        self.read_gateway = ReadGateway(self.rate_limit.path)
 
-    def get(self, path, params=None, ttl=None, discovery=False, *, request_timeout=None):
+    def get(self, path, params=None, ttl=None, discovery=False, *, request_timeout=None, headers=None):
         key = (path, tuple(sorted((params or {}).items())))
         # Keep one in-flight read per key; a slow optional market request
         # must not hold a global lock over account/other-market requests.
@@ -141,6 +143,7 @@ class PublicClient:
                 return cached[1], cached[3]
             proxy_attempt_failed = False
             self.rate_limit.check()
+            self.read_gateway.check()
             if discovery:
                 from src.execution.preparation import is_preparing
                 self.rate_limit.reserve_discovery(priority=is_preparing())
@@ -158,13 +161,20 @@ class PublicClient:
                     request_session = self._direct_session
                 for attempt in range(2):
                     try:
-                        if isinstance(request_session, httpx.Client):
-                            options = ({'timeout':httpx.Timeout(request_timeout,connect=min(2,request_timeout),pool=.5)}
-                                       if request_timeout is not None else {})
-                            response = request_session.get(self.base_url + path, params=params,**options)
-                        else:
-                            response = request_session.get(self.base_url + path, params=params,
-                                                           timeout=(min(5,request_timeout or 5), request_timeout or self.request_timeout))
+                        from src.common.request_stats import request as measure_request
+                        with measure_request(getattr(self.rate_limit, 'path', None), path, discovery) as measured:
+                            if isinstance(request_session, httpx.Client):
+                                options = ({'timeout':httpx.Timeout(request_timeout,connect=min(2,request_timeout),pool=.5)}
+                                           if request_timeout is not None else {})
+                                if headers:
+                                    options['headers'] = headers
+                                response = request_session.get(self.base_url + path, params=params,**options)
+                            else:
+                                options = {'headers': headers} if headers else {}
+                                response = request_session.get(self.base_url + path, params=params,
+                                                               timeout=(min(5,request_timeout or 5), request_timeout or self.request_timeout), **options)
+                            measured[0] = response.status_code
+                            self.read_gateway.reject(response.status_code, response.headers, path)
                         self.rate_limit.reject(response)
                         response.raise_for_status()
                         break
@@ -178,7 +188,10 @@ class PublicClient:
                         time.sleep(0.2)
                         if self.proxy_url and request_session is self.session:
                             proxy_attempt_failed = True
-                            self._proxy_failed_until = time.monotonic() + 60.0
+                            # A transient proxy failure does not prove direct
+                            # connectivity. Prefer direct only after it returns
+                            # a validated response; otherwise retry the configured
+                            # route on the next scheduled read.
                             if self._direct_session is None:
                                 self._direct_session = httpx.Client(
                                     timeout=httpx.Timeout(self.request_timeout, connect=3.0),
@@ -200,6 +213,9 @@ class PublicClient:
                     raise MarketDataError('接口返回错误格式或状态')
             except (httpx.HTTPError, requests.RequestException, ValueError, MarketDataError) as exc:
                 status = getattr(getattr(exc, 'response', None), 'status_code', None)
+                if (self.proxy_url and request_session is self._direct_session and
+                        status is None):
+                    self._proxy_failed_until = 0.0
                 if proxy_attempt_failed and self.proxy_url:
                     parsed = urlsplit(self.proxy_url)
                     proxy_host = parsed.hostname or '本地代理'
@@ -216,6 +232,13 @@ class PublicClient:
                 else:
                     self._cache[key] = (time.monotonic(), None, error, utc_now())
                 raise MarketDataError(error) from None
+            if self.proxy_url and request_session is self._direct_session:
+                # Fixed interval from a successful failover, not a sliding
+                # deadline extended by every subsequent direct response.
+                if proxy_attempt_failed:
+                    self._proxy_failed_until = time.monotonic() + 60.0
+            elif self.proxy_url and request_session is self.session:
+                self._proxy_failed_until = 0.0
             fetched_at = utc_now()
             self._http_rejections.pop(key, None)
             self._cache[key] = (time.monotonic(), data, None, fetched_at)

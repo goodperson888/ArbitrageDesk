@@ -201,6 +201,9 @@ class FastPathTests(unittest.TestCase):
 
     def test_funding_platform_reads_are_parallel_but_incomplete_accounting_still_blocks(self):
         s=ProfitExitMixin();s._exit_funding_lock=threading.Lock();s._exit_funding_cache={}
+        from src.execution.exit_funding_reads import ExitFundingReads
+        s._exit_funding_reads=ExitFundingReads(s._exit_funding_lock,s._exit_funding_cache)
+        s.position_monitor=None
         barrier=threading.Barrier(2)
         def read(*args):
             barrier.wait(timeout=1)

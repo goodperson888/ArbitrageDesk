@@ -48,6 +48,8 @@ class RateLimitGate:
     def check(self):
         remaining = self.remaining()
         if remaining > 0:
+            from src.common.request_stats import event
+            event(self.path, 'local_cooldown')
             raise RateLimitError(remaining)
 
     def optional_read_ready(self):
@@ -161,6 +163,7 @@ class RateLimitGate:
                 delay = 0
         if not math.isfinite(delay):
             delay = 0
+        server_retry = max(0, delay)
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.lock, self.path.with_suffix('.lock').open('a') as lockfile:
             fcntl.flock(lockfile, fcntl.LOCK_EX)
@@ -182,4 +185,10 @@ class RateLimitGate:
             finally:
                 if os.path.exists(temporary):
                     os.unlink(temporary)
+        from src.common.request_stats import rejected
+        try:
+            request_path = response.request.url.path
+        except (AttributeError, RuntimeError):
+            request_path = None
+        rejected(self.path, until-now, server_retry, response.headers, request_path)
         raise RateLimitError(until - now)

@@ -11,6 +11,18 @@ from src.web.history_cache import ProjectionCache, enrich_history
 
 
 class CloseOutcomeTests(unittest.TestCase):
+    def test_cancel_reason_local_rejection_and_check_reuse_are_visible(self):
+        self.add_receipt('lighter', 'zero', 'canceled', 0,
+                         platform_reason='保护限价范围内流动性不足', limit_price=20.26,
+                         account_check_ms=.03, account_check_source='reused_close')
+        self.history.append('close_receipt', position_id='vvv', venue='lighter_rh',
+                            confirmed=True, status='rejected', filled_size=0, submitted=False,
+                            reason='账户读取期间状态已变化，请重新核对')
+        text = close_outcome(self.row, self.decisions, self.events())['text']
+        for value in ('保护限价范围内流动性不足', '20.26', '复用本次补平核验',
+                      '未发送到平台', '账户读取期间状态已变化'):
+            self.assertIn(value, text)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

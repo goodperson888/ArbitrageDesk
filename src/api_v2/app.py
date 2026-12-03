@@ -163,7 +163,10 @@ async def calculate_opportunities(symbol: str, pairs: Sequence[Tuple[str, str]],
             return await bounded(get_adapter(name).get_quote(symbol), adapter_timeout(get_adapter(name)))
     fetched = await asyncio.gather(*(fetch(name) for name in requested))
     quotes_by_venue = dict(zip(requested, fetched))
-    return build_opportunities(symbol, pairs, quotes_by_venue, record=record, notional=notional)
+    rows = build_opportunities(symbol, pairs, quotes_by_venue, record=False, notional=notional)
+    if record:
+        await asyncio.to_thread(state.history.append, canonical_perpetual(symbol), rows)
+    return rows
 
 
 def _metadata_number(quote: QuoteSnapshot, key: str) -> Optional[float]:
@@ -432,7 +435,9 @@ def apply_gross_spread_filter(rows: List[Opportunity], minimum: float = 0,
 @app.get("/api/v2/health")
 async def health() -> dict:
     from src.common.quote_clock import quote_clock
+    from src.common.release_info import release_info
     return {"service": "arbitrage-desk-api", "version": app.version, "mode": "readonly",
+            "release": release_info(),
             "quote_clock": quote_clock.status()}
 
 
@@ -516,10 +521,17 @@ async def opportunities(symbol: Optional[str] = Query(default=None),
         pairs = list(combinations(state.adapters.keys(), 2))
     if not pairs or any(any(name not in state.adapters for name in pair) for pair in pairs):
         return []
-    batches = await asyncio.gather(*(calculate_opportunities(item, pairs, notional) for item in symbols_list))
-    result = apply_gross_spread_filter([row for batch in batches for row in batch], gross_min_bps, gross_max_bps)
+    batches = await asyncio.gather(*(calculate_opportunities(item, pairs, notional, record=False)
+                                     for item in symbols_list))
+    observed = [row for batch in batches for row in batch]
+    # Keep SQLite writes/retention out of the event loop. One transaction per
+    # batch also avoids serial disk work for each market in a browser scan.
+    await asyncio.to_thread(state.history.append_many, observed)
+    result = apply_gross_spread_filter(observed, gross_min_bps, gross_max_bps)
     result.sort(key=opportunity_sort_key, reverse=True)
-    return sorted(attach_history_stats(result, notional, target_mode, target_window_seconds, history_window_seconds), key=opportunity_sort_key, reverse=True)
+    enriched = await asyncio.to_thread(attach_history_stats, result, notional, target_mode,
+                                      target_window_seconds, history_window_seconds)
+    return sorted(enriched, key=opportunity_sort_key, reverse=True)
 
 
 @app.get("/api/v2/best-opportunities", response_model=List[Opportunity])
@@ -603,7 +615,9 @@ async def best_opportunities(response: Response, venues: Optional[str] = Query(d
     # for every market/pair in a full exchange scan.
     await asyncio.to_thread(state.history.append_many, result)
     result.sort(key=opportunity_sort_key, reverse=True)
-    return sorted(attach_history_stats(result, notional, target_mode, target_window_seconds, history_window_seconds), key=opportunity_sort_key, reverse=True)[:limit]
+    enriched = await asyncio.to_thread(attach_history_stats, result, notional, target_mode,
+                                      target_window_seconds, history_window_seconds)
+    return sorted(enriched, key=opportunity_sort_key, reverse=True)[:limit]
 
 
 @app.get("/api/v2/history")

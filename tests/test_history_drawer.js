@@ -18,6 +18,7 @@ const context=vm.createContext({window:{QuoteFreshness:{describe:()=>({buyLabel:
     fetch:url=>new Promise(resolve=>{(url.includes('/quotes?')?quoteRequests:otherRequests).push({url,resolve});}),
     setInterval:fn=>timers.push(fn),clearInterval(){},console,Date:class extends Date {static now(){return now;}}});
 vm.runInContext(fs.readFileSync('src/web/static/js/quote_freshness.js','utf8'),context);
+vm.runInContext(fs.readFileSync('src/web/static/js/pnl_breakdown.js','utf8'),context);
 const drawerSource=fs.readFileSync('src/web/static/js/cross_venue.js','utf8').replace(/\}\)\(\);\s*$/,
     'window.testQuality=renderReversionQuality;window.testEntryPoint=positionEntryPoint;window.testChannelSpec=drawerChannelSpec;window.testChannelState=drawerChannelState;window.testChannelNote=channelChartNote;window.testRenderChart=renderReversionChart;window.testCloseDrawer=closeDrawer;window.testOpenDrawer=openDrawer;window.testQuoteUpdate=rows=>drawerQuoteUpdate?.(rows.map(refreshReversionEstimate));})();');
 vm.runInContext(drawerSource,context);
@@ -261,8 +262,12 @@ const position={id:'original',symbol:'PUMP',status:'open',variational_venue:'lig
     variational_size:2,lighter_size:2,current_spread_bps:null,unrealized_pnl_usdc:null,mark_error:'arcus：行情限流'};
 context.window.openOpportunityHistoryDrawer(position);
 const body=nodes.get('opportunity-drawer-body'), grid=body.children[0];
+assert.match(grid.children.find(item=>item.innerHTML.includes('浮动盈亏（估算）')).bold.title,
+    /Lighter 已结算资金费：待获取/);
 assert.match(body.text,/arcus：行情限流/);
 context.window.updateOpportunityHistoryPositions([{...position,current_spread_bps:20.47,unrealized_pnl_usdc:-.0112,mark_error:null}]);
+assert.match(grid.children.find(item=>item.innerHTML.includes('浮动盈亏（估算）')).bold.title,
+    /当前浮动估值：-0.011200 USDC/);
 assert.equal(body.children[0],grid,'updating history metrics preserves the chart and drawer DOM');
 assert.match(body.text,/20\.47 bps/);
 assert.match(body.text,/-0\.0112 U/);
@@ -325,6 +330,33 @@ assert.equal(body.children[0],monitorGrid,'profit state updates keep the chart a
 assert.match(body.text,/已回归 · 价格保护后净收益未达门槛/);
 context.window.openOpportunityHistoryDrawer({...recovered,hedge_status:'single_leg_recovered',rollback_explanation:{text:'第一腿下单 2，第二腿未提交；保护价差不足'}});
 assert.match(body.text,/第一腿下单 2，第二腿未提交/);
+const gme={...position,id:'gme',symbol:'GME',variational_size:.471,lighter_size:.471,
+    entry_size_variational:.471,entry_size_lighter:.471,entry_price_variational:25.415,
+    entry_price_lighter:25.45,entry_fees_usdc:.00255322,target_entry_net_bps:11.774802105362118,
+    entry_target:{target_mode:'channel',target_bps:-54.1074,frozen_at:'2026-11-16T09:10:02Z',
+        channel:{...channel,center_bps:-29.0652,exit_mode:'opposite'}},
+    entry_target_projection:{close_buy_price:25.4045,close_sell_price:25.4864,
+        close_fees_per_unit:.011468878,funding_cost_per_unit:0,exit_credit_per_unit:.07038772061504694}};
+context.window.openOpportunityHistoryDrawer(gme);
+const savedMetric=label=>body.children[0].children.find(item=>item.innerHTML==='<span>'+label+'</span><b></b>').bold.textContent;
+assert.equal(savedMetric('入场预计整轮净价差'),'11.77 bps');
+assert.equal(savedMetric('入场预计回归净收益'),'0.014114 U');
+assert.equal(savedMetric('入场冻结中心'),'-29.07 bps','the nested channel center is preserved for old positions');
+assert.match(body.text,/2026\/11\/16 17:10:02/,'snapshot times consistently use Beijing time');
+assert.match(body.text,/每单位资金费预算 0\.00000000/,'a saved zero budget is valid evidence');
+assert.match(body.text,/入场预计净收益 = 入场价差金额/);
+assert.doesNotMatch(body.text,/首档容量估算|磨损明细|买入报价|卖出报价/,'history does not show empty opportunity-only fields');
+const gmeGrid=body.children[0];
+context.window.testQuoteUpdate([{canonical_symbol:'GME',buy_venue:'arcus',sell_venue:'lighter',buy_price:30,sell_price:40,
+    gross_bps:1000,net_bps:900,buy_age_seconds:0,sell_age_seconds:0,return_preview:{net_bps:800}}]);
+assert.equal(body.children[0],gmeGrid);
+assert.equal(savedMetric('入场预计整轮净价差'),'11.77 bps','new quotes cannot replace the saved entry estimate');
+context.window.updateOpportunityHistoryPositions([{...gme,target_entry_net_bps:12}]);
+assert.equal(savedMetric('入场预计整轮净价差'),'12.00 bps','background corrections update the saved snapshot display');
+context.window.openOpportunityHistoryDrawer(position);
+assert.match(body.text,/旧记录未保存/,'missing old evidence is explained instead of reconstructed from today');
+context.window.openOpportunityHistoryDrawer({...gme,entry_size_variational:1e-9,entry_size_lighter:9e-9});
+assert.match(savedMetric('入场预计回归净收益'),/数量未成对/,'small unequal fills are not treated as paired');
 (async()=>{
  const preview={version:1,requested_target_mode:'center',window_seconds:604800,target_mode:'center',target_bps:12,
   net_bps:-17.4,profit_usdc:-.02088,minimum_bps:8,meets_floor:false,quantity:.009,reference_notional:12,
@@ -419,6 +451,23 @@ assert.match(body.text,/第一腿下单 2，第二腿未提交/);
  qualityRequest.resolve({ok:true,json:async()=>({quality_ready:false,statistics_ready:true,quality_reason:'还没有足够原始样本'})});
  await new Promise(resolve=>setImmediate(resolve));
  assert.match(qualityDetails.children[1].text,/还没有足够原始样本/);
+ // Rapid range changes must only change chart data; late old requests cannot
+ // replace the selected range, strategy statistics or the frozen target.
+ const rangeControls=body.children.find(item=>item.className==='drawer-history-controls');
+ const rangeSelect=rangeControls.children[0].children[0];
+ const previousCount=otherRequests.length;
+ rangeSelect.value='604800';const oldRange=rangeSelect.listeners.change();
+ const oldRequest=otherRequests.slice(previousCount).find(r=>r.url.includes('/history?')&&new URL(r.url).searchParams.get('pair')==='arcus->lighter');
+ rangeSelect.value='7776000';const newRange=rangeSelect.listeners.change();
+ const newRequest=otherRequests.slice(previousCount).find(r=>r.url.includes('/history?')&&new URL(r.url).searchParams.get('pair')==='arcus->lighter'&&new URL(r.url).searchParams.get('seconds')==='7776000');
+ newRequest.resolve({ok:true,json:async()=>[{timestamp:201,gross_bps:7}]});await newRange;
+ oldRequest.resolve({ok:true,json:async()=>[{timestamp:101,gross_bps:9}]});await oldRange;
+ assert.ok(chartOptions.series[0].data.some(p=>p[0]===201000),'latest range owns the displayed history');
+ assert.ok(!chartOptions.series[0].data.some(p=>p[0]===101000),'late history cannot overwrite the selected range');
+ const preferences=JSON.parse(storage.get('arbdesk.crossVenuePrefs'));
+ assert.equal(preferences.drawerHistoryWindow,7776000);
+ assert.equal(preferences.historyWindow,86400,'drawer does not change list history statistics');
+ assert.equal(preferences.reversionWindow,604800,'drawer does not change the strategy/filter window');
  context.window.testCloseDrawer();
  console.log('History drawer recovery, canonical channel bounds, frozen targets, live reuse, races and stale clearing: PASS');
 })().catch(error=>{console.error(error);process.exitCode=1;});

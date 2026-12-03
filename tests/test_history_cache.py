@@ -36,6 +36,26 @@ class HistoryCacheTests(unittest.TestCase):
         self.path.write_text(json.dumps(dict(positions=[asdict(self.position)],daily_trades=1,
             daily_pnl=0,day=datetime.now().date().isoformat()),default=lambda v:v.isoformat()))
 
+    def test_order_poll_can_skip_full_event_count_without_omitting_event_details(self):
+        with patch.object(web.strategy.history, 'count', side_effect=AssertionError('full archive scan')), \
+             patch.object(web.strategy.history, 'recent', return_value=[dict(id=7, event='stage_completed')]) as recent:
+            response = web.app.test_client().get('/api/execution-history?event_totals=0&event_page_size=200')
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertIsNone(data['events_total'])
+        self.assertEqual(data['events'], [dict(id=7, event='stage_completed')])
+        self.assertIn('open_positions', data)
+        recent.assert_called_once_with(200, 0)
+
+    def test_event_pagination_still_reports_exact_count(self):
+        with patch.object(web.strategy.history, 'count', return_value=321) as count, \
+             patch.object(web.strategy.history, 'recent', return_value=[]) as recent:
+            response = web.app.test_client().get('/api/execution-history?event_page=2&event_page_size=20')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['events_total'], 321)
+        count.assert_called_once_with()
+        recent.assert_called_once_with(20, 20)
+
     def monitor(self, price):
         return dict(heartbeat_stale=False,positions=[dict(id='cached',symbol='SUI',legs={
             venue:dict(venue=venue,bid=price,ask=price,fee_bps=0,

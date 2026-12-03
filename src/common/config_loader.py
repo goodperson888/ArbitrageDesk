@@ -65,8 +65,9 @@ class ConfigLoader:
         """获取通用配置"""
         return self.config.get('common', {})
 
-    def update_strategy(self, payload):
-        """Validate only supported UI settings and atomically persist them."""
+    @staticmethod
+    def validate_strategy(config, payload=None):
+        """Validate an update or a restored strategy without I/O or environment reads."""
         allowed = {
             'spread_threshold': {'min': (0, 10000), 'max': (0, 10000)},
             'trading': {'position_size': (1, 1000000), 'max_positions': (1, 100),
@@ -109,9 +110,41 @@ class ConfigLoader:
                        'convergence_or_profit', 'disabled'}
         convergence_targets = {'center', 'zero', 'either'}
         entry_modes = {'fixed', 'adaptive_quantile', 'channel'}
+        if payload is None:
+            strategy = config.get('strategy')
+            if not isinstance(strategy, dict):
+                raise ValueError('缺少有效的策略配置')
+            extra = {
+                'trading': {'capital_allocation_mode', 'leverage_mode'},
+                'channel_policy': {'method', 'exit_mode'},
+                'position_policy': {'mode'},
+                'close_policy': {'convergence_basis', 'mode', 'target_mode'},
+                'entry_policy': {'mode', 'funding_mode'},
+            }
+            restored = {}
+            for group, limits in allowed.items():
+                values = strategy.get(group, {})
+                if not isinstance(values, dict):
+                    raise ValueError('配置分组格式错误: ' + group)
+                supported = set(limits) | extra.get(group, set())
+                restored[group] = {key: value for key, value in values.items() if key in supported}
+            if 'volume_priority' in strategy:
+                restored['volume_priority'] = strategy['volume_priority']
+            # Preserve older, non-UI settings, but never accept invalid timing
+            # parameters merely because the settings panel does not edit them.
+            wash = strategy.get('wash_trading', {})
+            for key in ('trade_interval_min', 'trade_interval_max'):
+                value = wash.get(key, 0)
+                if (isinstance(value, bool) or not isinstance(value, (int, float)) or
+                        not math.isfinite(value) or value < 0):
+                    raise ValueError('交易间隔无效')
+            if ('trade_interval_min' in wash and 'trade_interval_max' in wash and
+                    wash['trade_interval_min'] > wash['trade_interval_max']):
+                raise ValueError('最小交易间隔不能大于最大交易间隔')
+            payload = {'strategy': restored}
         if not isinstance(payload, dict) or set(payload) != {'strategy'} or not isinstance(payload['strategy'], dict):
             raise ValueError('配置必须只包含 strategy 对象')
-        new = copy.deepcopy(self.config)
+        new = copy.deepcopy(config)
         target = new.setdefault('strategy', {})
         for group, values in payload['strategy'].items():
             if group == 'volume_priority' and isinstance(values, bool):
@@ -194,6 +227,11 @@ class ConfigLoader:
             funding = entry.get('funding_reserve_bps')
             if isinstance(funding, bool) or not isinstance(funding, (int, float)) or not math.isfinite(funding) or funding < 0:
                 raise ValueError('请设置整轮资金费预算；未知成本不能按零放行')
+        return new
+
+    def update_strategy(self, payload):
+        """Validate only supported UI settings and atomically persist them."""
+        new = self.validate_strategy(self.config, payload)
         temporary = self.config_path.with_suffix('.tmp')
         with temporary.open('w', encoding='utf-8') as out:
             yaml.safe_dump(new, out, allow_unicode=True, sort_keys=False)

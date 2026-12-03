@@ -196,6 +196,7 @@ class GridTests(unittest.TestCase):
         self.assertIsNone(self.s.close_reason(p))
         self.a.fee_bps = 0
         self.a.reconcile_funding = lambda *args: None
+        self.s._exit_funding_cache.clear()
         self.assertIsNone(self.s.close_reason(p))
         p.open_time -= timedelta(hours=2)
         self.assertEqual(self.s.close_reason(p), '最长持仓保护')
@@ -204,12 +205,13 @@ class GridTests(unittest.TestCase):
         self.assertTrue(self.enter())
         p=self.s.positions[0]
         self.a.price=100
+        approved = self.s._allocate_exit_profit_room(self.s._grid_exit_estimate(p))
         with patch.object(self.a,'place_order',wraps=self.a.place_order) as first, \
                 patch.object(self.b,'place_order',wraps=self.b.place_order) as second:
             self.assertTrue(self.s.close_position(p,'网格逐层净收益退出'))
         self.assertTrue(first.call_args.kwargs['reduce_only'])
         self.assertTrue(second.call_args.kwargs['reduce_only'])
-        self.assertEqual(first.call_args.kwargs['slippage_bps'],2)
+        self.assertEqual(first.call_args.kwargs['slippage_bps'],approved['legs']['variational']['slippage_bps'])
         self.assertIn('submit_deadline_monotonic',first.call_args.kwargs['quote'])
         self.assertEqual(p.status,'closed')
 

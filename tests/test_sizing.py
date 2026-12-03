@@ -38,6 +38,36 @@ class SizingTests(unittest.TestCase):
         self.assertTrue(p['available']);self.assertLessEqual(p['protected_notional'],1)
         self.assertEqual(p['quantity'],.009)
 
+    def test_second_buy_hard_limit_sizes_amount_without_charging_more_return_budget(self):
+        args = ({'bid': 100.01, 'ask': 100.01, 'fee_bps': 0},
+                {'bids': [{'price': 100, 'size': 10}], 'asks': [{'price': 100, 'size': 10}]},
+                100.05, 3, 0, 500)
+        kwargs = dict(slippage_bps=2, lighter_fee_bps=0,
+                      edge_model=lambda *a: dict(net_edge_bps=20, estimated_entry_edge_usdc=float(a[-1])*.2))
+        before = allocate(*args, **kwargs)[1]
+        after = allocate(*args, **kwargs, hedge_buy_slippage_bps=10)[1]
+        self.assertEqual((before['quantity'], after['quantity']), (1, .999))
+        self.assertLessEqual(after['quantity'] * 100 * 1.001, 100.05)
+        self.assertLessEqual(after['protected_notional'], 100.05)
+        self.assertEqual(after['net_edge_bps'], before['net_edge_bps'])
+        self.assertEqual(after['slippage_budget_bps'], before['slippage_budget_bps'])
+
+    def test_hedge_headroom_does_not_discount_first_buy_or_smaller_existing_quantity(self):
+        kwargs = dict(slippage_bps=2, hedge_buy_slippage_bps=100)
+        a = self.plans([{'price': 101, 'size': 10}], **kwargs)[0]
+        b = self.plans([{'price': 101, 'size': 10}], slippage_bps=2)[0]
+        self.assertEqual(a, b)
+        kwargs['edge_model'] = lambda *a: dict(net_edge_bps=20, estimated_entry_edge_usdc=1)
+        args = ({'bid': 100.01, 'ask': 100.01, 'fee_bps': 0},
+                {'bids': [], 'asks': [{'price': 100, 'size': 10}]}, 100.05, 3, 0, 500)
+        p = allocate(*args, lighter_fee_bps=0, max_quantity=.5, **kwargs)[1]
+        self.assertEqual(p['quantity'], .5)
+
+    def test_invalid_hedge_headroom_fails_before_allocation(self):
+        for value in (-1, 101, float('nan'), None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.plans([{'price': 101, 'size': 1}], hedge_buy_slippage_bps=value)
+
     def test_never_extrapolate_missing_depth(self):
         p=self.plans([{'price':101,'size':.013}])[0]
         self.assertEqual(p['quantity'],.013)

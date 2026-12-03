@@ -73,6 +73,20 @@ def close_outcome(row, decisions, events):
                          + '：' + str(receipt.get('status') or '终态未知')
                          + '；成交 ' + display(filled) + (' @ ' + display(receipt.get('average_price')) if filled else '')
                          + '；' + stamp)
+            if receipt.get('platform_reason'):
+                lines.append(name + ' 原因：' + receipt['platform_reason'])
+            elif receipt.get('reason'):
+                lines.append(name + ' 原因：' + receipt['reason'])
+            if receipt.get('submitted') is False:
+                lines.append(name + ' 本次在提交前被拦截，未发送到平台。')
+            limit = number(receipt.get('limit_price'))
+            if limit is not None:
+                lines.append(name + ' 本次保护限价 ' + display(limit))
+            check_ms = number(receipt.get('account_check_ms'))
+            source = {'fresh': '读取账户', 'reused_close': '复用本次补平核验',
+                      'reused_entry': '复用本次配对核验'}.get(receipt.get('account_check_source'))
+            if source and check_ms is not None:
+                lines.append(name + ' 提交前检查：' + source + '，' + display(check_ms, ' ms'))
         plan = (allowed.get('legs') or {}).get(leg, {})
         actual = number(row.get('close_price_' + leg))
         bound = number(plan.get('bound'))

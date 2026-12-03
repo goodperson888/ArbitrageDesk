@@ -23,7 +23,7 @@ class OrderJournal:
         db.row_factory = sqlite3.Row
         return db
 
-    def reserve(self, venue, account, client_id, intent):
+    def reserve(self, venue, account, client_id, intent, accepted_client_ids=()):
         if not client_id or len(client_id) > 128:
             raise ValueError('需要唯一 client_order_id')
         serialized = json.dumps(intent, sort_keys=True, allow_nan=False)
@@ -35,8 +35,12 @@ class OrderJournal:
                 if old['intent'] != serialized:
                     raise ValueError('同一订单编号不能改变参数')
                 return dict(old), False
-            unresolved = db.execute("SELECT seq FROM orders WHERE venue=? AND account=? AND state IN ('submitting','unknown')",
-                                    (venue, str(account))).fetchone()
+            rows = db.execute("SELECT client_id,state FROM orders WHERE venue=? AND account=? AND state IN ('submitting','unknown')",
+                              (venue, str(account))).fetchall()
+            # Only this live adapter's acknowledged sibling submissions may
+            # overlap. Restarted/unacknowledged/unknown intents still fence.
+            allowed = set(accepted_client_ids)
+            unresolved = any(row['state'] == 'unknown' or row['client_id'] not in allowed for row in rows)
             # An unknown entry intent must block any new exposure, but a
             # separately identified reduce-only close is the safe recovery
             # path after a confirmed fill whose fee/accounting evidence is

@@ -223,6 +223,14 @@ class FinalQuoteTests(unittest.TestCase):
         leverage.assert_called_once_with('BTC')
         self.assertEqual(self.first.sends + self.second.sends, [])
 
+    def test_explicit_margin_setting_change_refreshes_account_proofs_before_either_send(self):
+        self.strategy.target_leverage = 5
+        self.strategy.leverage_mode = 'enforce_common'
+        with patch.object(self.strategy, '_ensure_common_leverage', return_value=[{'changed': True}]):
+            self.assertTrue(self.strategy.execute_arbitrage(self.opportunity))
+        self.assertEqual((self.first.reads, self.second.reads), (2, 2))
+        self.assertEqual((len(self.first.sends), len(self.second.sends)), (1, 1))
+
 
 class LighterFinalAccountGuardTests(unittest.TestCase):
     def test_quote_expiring_in_last_account_read_is_rejected_before_send(self):

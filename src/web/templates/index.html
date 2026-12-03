@@ -5,17 +5,21 @@
   <meta name="local-token" content="{{ local_token }}">
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <title>Arbitrage Desk · 多平台价差</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=31">
+  <link rel="stylesheet" href="/static/css/style.css?v=33">
   <link rel="stylesheet" href="/static/css/dashboard.css?v=6">
   <script defer src="/static/vendor/echarts.min.js"></script>
   <script defer src="/static/js/position_monitor.js?v=10"></script>
   <script defer src="/static/js/dashboard.js?v=2"></script>
   <link rel="stylesheet" href="/static/css/manual_close.css?v=2">
   <script defer src="/static/js/manual_close.js?v=1"></script>
-  <script defer src="/static/js/app.js?v=68"></script>
-  <script defer src="/static/js/operations.js?v=95"></script>
+  <script defer src="/static/js/pnl_breakdown.js?v=2"></script>
+  <script defer src="/static/js/history_range.js?v=1"></script>
+  <script defer src="/static/js/app.js?v=72"></script>
+  <script defer src="/static/js/config_transfer.js?v=2"></script>
+  <link rel="stylesheet" href="/static/css/config_transfer.css?v=1">
+  <script defer src="/static/js/operations.js?v=96"></script>
   <script defer src="/static/js/quote_freshness.js?v=1"></script>
-    <script defer src="/static/js/cross_venue.js?v=111"></script>
+    <script defer src="/static/js/cross_venue.js?v=114"></script>
   <link rel="stylesheet" href="/static/css/strategy_preview.css?v=4">
   <script defer src="/static/js/strategy_preview.js?v=5"></script>
 </head>
@@ -59,11 +63,11 @@
     </details>
   </section>
   <section class="panel cross-venue-panel" id="cross-venue-scanner" aria-label="跨平台组合扫描">
-    <div class="panel-title opportunity-heading"><div><h2>价差机会</h2></div><div class="opportunity-heading-actions"><span class="pill neutral" id="v2-api-state">连接中</span><details class="desk-display-options"><summary>显示选项</summary><div><label class="update-speed">页面更新<select id="v2-refresh-speed" aria-label="页面更新频率"><option value="0">自动</option><option value="2000">2 秒</option><option value="5000">5 秒</option><option value="10000">10 秒</option><option value="30000">30 秒</option></select></label><label class="update-speed">历史统计<select id="v2-history-window" aria-label="历史价差统计范围"><option value="86400">24 小时</option><option value="604800">7 天</option><option value="2592000">30 天（5 分钟聚合）</option><option value="7776000">90 天（1 小时聚合）</option></select></label><button id="v2-auto" class="secondary compact-action" type="button" aria-pressed="true">自动更新：开</button></div></details></div></div>
+    <div class="panel-title opportunity-heading"><div><h2>价差机会</h2></div><div class="opportunity-heading-actions"><span class="pill neutral" id="v2-api-state">连接中</span><details class="desk-display-options"><summary>显示选项</summary><div><label class="update-speed">页面更新<select id="v2-refresh-speed" aria-label="页面更新频率"><option value="0">自动</option><option value="2000">2 秒</option><option value="5000">5 秒</option><option value="10000">10 秒</option><option value="30000">30 秒</option></select></label><label class="update-speed">列表历史范围<select id="v2-history-window" aria-label="列表历史价差统计范围"><option value="86400">24 小时</option><option value="604800">7 天</option><option value="2592000">30 天（5 分钟聚合）</option><option value="7776000">90 天（1 小时聚合）</option></select></label><button id="v2-auto" class="secondary compact-action" type="button" aria-pressed="true">自动更新：开</button></div></details></div></div>
     <div class="cross-venue-controls">
       <fieldset class="venue-picker" aria-label="参与平台"><legend>参与平台</legend><div id="v2-venue-select" role="group"></div><span id="v2-venue-hint">至少选两个平台</span></fieldset>
       <fieldset class="symbol-picker" aria-label="对比品种"><legend>对比品种</legend><div class="symbol-mode-row"><select id="v2-symbol-mode"><option value="all">全品种机会</option><option value="selected">指定品种</option></select><input id="v2-symbol-search" type="search" placeholder="搜索指定品种" aria-label="搜索指定品种"><span id="v2-symbol-hint">扫描各平台共同目录</span></div><details class="symbol-list-disclosure" id="symbol-select-disclosure" open><summary>指定品种</summary><div id="v2-symbol-select" role="group" aria-label="指定品种列表"></div></details><details class="symbol-list-disclosure excluded-symbols-disclosure"><summary>排除不做的品种 <span id="v2-exclude-hint" class="muted">未设置</span></summary><div class="symbol-mode-row exclude-search-row"><input id="v2-exclude-search" type="search" placeholder="搜索并排除品种" aria-label="搜索并排除品种"></div><div id="v2-exclude-select" role="group" aria-label="排除品种列表"></div></details></fieldset>
-      <details class="opportunity-filter-disclosure" id="v2-opportunity-filters"><summary>机会筛选 <span id="v2-opportunity-filter-summary" class="muted">历史中心 · 偏离不限 · 次数不限 · 时间不限 · 样本不限</span></summary><p class="chart-note">筛选会影响列表及下次实盘候选；当前运行范围和已有仓位目标保持启动时的配置。</p><div class="reversion-filter-grid opportunity-filter-grid"><label>最低毛价差绝对值 / %<input id="v2-spread-min" type="number" min="0" step="0.01" value="0" aria-label="毛价差最低百分比"><small>0 = 不限</small></label><label>最高毛价差绝对值 / %<input id="v2-spread-max" type="number" min="0" step="0.01" value="0" aria-label="毛价差最高百分比"><small>0 = 不限</small></label><label>回归统计目标<select id="v2-reversion-target"><option value="center">历史中心（推荐）</option><option value="zero">回归到 0</option><option value="either">中心或 0</option></select></label><label>回归前最小偏离 / %<input id="v2-reversion-min-deviation" type="number" min="0" step="0.01" value="0"><small>0 = 不限；建议先试 0.05%–0.10%</small></label><label>统计窗口<select id="v2-reversion-window"><option value="86400">近 24 小时</option><option value="259200">近 3 天</option><option value="604800">近 7 天</option><option value="2592000">近 30 天（5 分钟聚合）</option><option value="7776000">近 90 天（1 小时聚合）</option></select></label><label>近窗口至少回归 / 次<input id="v2-reversion-min-count" type="number" min="0" step="1" value="0"><small>0 = 不限</small></label><label>回归时效<select id="v2-reversion-recency-mode"><option value="hard">硬过滤：超时排除</option><option value="soft">软排序：近期优先</option></select><small>软排序只调整同等收益的优先级；修改用于下次启动</small></label><label>近期回归参考 / 小时<input id="v2-reversion-max-age" type="number" min="0" step="0.1" value="0"><small>硬过滤为时限，软排序为优先范围；0 = 不限</small></label><label>最少历史样本 / 个<input id="v2-reversion-min-samples" type="number" min="0" step="10" value="0"><small>0 = 不限</small></label></div><span id="v2-spread-filter-hint" class="sr-only"></span><span id="v2-reversion-filter-hint">未启用机会筛选；点击机会详情仍可查看近几天的每次回归。</span></details>
+      <details class="opportunity-filter-disclosure" id="v2-opportunity-filters"><summary>机会筛选 <span id="v2-opportunity-filter-summary" class="muted">历史中心 · 偏离不限 · 次数不限 · 时间不限 · 样本不限</span></summary><p class="chart-note">筛选会影响列表及下次实盘候选；当前运行范围和已有仓位目标保持启动时的配置。</p><div class="reversion-filter-grid opportunity-filter-grid"><label>最低毛价差绝对值 / %<input id="v2-spread-min" type="number" min="0" step="0.01" value="0" aria-label="毛价差最低百分比"><small>0 = 不限</small></label><label>最高毛价差绝对值 / %<input id="v2-spread-max" type="number" min="0" step="0.01" value="0" aria-label="毛价差最高百分比"><small>0 = 不限</small></label><label>回归统计目标<select id="v2-reversion-target"><option value="center">历史中心（推荐）</option><option value="zero">回归到 0</option><option value="either">中心或 0</option></select></label><label>回归前最小偏离 / %<input id="v2-reversion-min-deviation" type="number" min="0" step="0.01" value="0"><small>0 = 不限；建议先试 0.05%–0.10%</small></label><label>筛选统计窗口<select id="v2-reversion-window"><option value="86400">近 24 小时</option><option value="259200">近 3 天</option><option value="604800">近 7 天</option><option value="2592000">近 30 天（5 分钟聚合）</option><option value="7776000">近 90 天（1 小时聚合）</option></select></label><label>近窗口至少回归 / 次<input id="v2-reversion-min-count" type="number" min="0" step="1" value="0"><small>0 = 不限</small></label><label>回归时效<select id="v2-reversion-recency-mode"><option value="hard">硬过滤：超时排除</option><option value="soft">软排序：近期优先</option></select><small>软排序只调整同等收益的优先级；修改用于下次启动</small></label><label>近期回归参考 / 小时<input id="v2-reversion-max-age" type="number" min="0" step="0.1" value="0"><small>硬过滤为时限，软排序为优先范围；0 = 不限</small></label><label>最少历史样本 / 个<input id="v2-reversion-min-samples" type="number" min="0" step="10" value="0"><small>0 = 不限</small></label></div><span id="v2-spread-filter-hint" class="sr-only"></span><span id="v2-reversion-filter-hint">未启用机会筛选；点击机会详情仍可查看近几天的每次回归。</span></details>
       <button id="v2-scan" class="secondary" type="button">刷新报价</button>
       <button id="v2-scan-best" class="secondary" type="button" title="切换到全部共同品种并扫描">扫描全部品种</button>
     </div>
@@ -86,7 +90,8 @@
 <div class="readiness-strip" hidden><span id="readiness-summary" role="status">正在检查所选平台的实盘条件…</span><button class="secondary" id="readiness-open">进入实盘检查</button></div>
   <details class="secondary-data panel" id="history-details" aria-label="历史趋势与报价详情"><summary>单品种行情详情</summary><div class="secondary-data-body">
   <section class="market-workspace" aria-label="价差走势与平台报价">
-    <article class="panel chart-panel"><div class="panel-title"><h2 id="chart-title">所选平台价差趋势 <span class="muted">%</span></h2><div class="chart-controls"><label class="compact-label"><span class="sr-only">平台路线</span><select id="history-pair"><option value="">全部已选路线</option></select></label><label class="compact-label"><span class="sr-only">时间范围</span><select id="history-range"><option value="300">近 5 分钟</option><option value="900">近 15 分钟</option><option value="3600" selected>近 1 小时</option><option value="21600">近 6 小时</option><option value="86400">近 24 小时</option><option value="604800">近 7 天</option><option value="2592000">近 30 天（5 分钟聚合）</option><option value="7776000">近 90 天（1 小时聚合）</option></select></label><label class="compact-label"><span class="sr-only">曲线口径</span><select id="chart-mode"><option value="reference">参考走势 · 含缓存</option><option value="fresh">仅新鲜报价 · 10 秒内</option></select></label></div></div>
+    <article class="panel chart-panel"><div class="panel-title"><h2 id="chart-title">所选平台价差趋势 <span class="muted">%</span></h2><div class="chart-controls"><label class="compact-label"><span class="sr-only">平台路线</span><select id="history-pair"><option value="">全部已选路线</option></select></label><label class="compact-label"><span>图表显示范围</span><select id="history-range" aria-describedby="history-availability"><option value="300">近 5 分钟</option><option value="900">近 15 分钟</option><option value="3600" selected>近 1 小时</option><option value="21600">近 6 小时</option><option value="86400">近 24 小时</option><option value="604800">近 7 天</option><option value="2592000">近 30 天（5 分钟聚合）</option><option value="7776000">近 90 天（1 小时聚合）</option></select></label><label class="compact-label"><span class="sr-only">曲线口径</span><select id="chart-mode"><option value="reference">参考走势 · 含缓存</option><option value="fresh">仅新鲜报价 · 10 秒内</option></select></label></div></div>
+      <div class="history-availability-row"><span class="history-range-help"><button type="button" aria-label="图表范围与历史保存说明" aria-describedby="history-range-retention-note">?</button><span id="history-range-retention-note" class="history-range-tooltip" role="tooltip">本地最多保留 90 天：最近 7 天每 30 秒采样，第 8–30 天每 5 分钟聚合，第 31–90 天每小时聚合。跨度可能含缺口，缺失历史需逐步积累。切换图表范围不改变策略统计窗口或已有仓位目标。</span></span><p id="history-availability" class="chart-note history-availability" role="status">图表历史跨度读取中…</p></div>
       <div id="spreadChart" role="img" aria-label="所选平台组合的历史价差趋势图"></div><p id="chart-note" class="chart-note">选择机会后显示对应买入平台和卖出平台的历史价差。</p>
     </article>
     <div class="quote-stack" aria-label="平台报价对照">
@@ -124,7 +129,11 @@
   </details>
   <details class="panel allocation-panel"><summary>自动缩量预览 <span class="muted" id="allocation-cap">全局硬上限 {{ notional_cap }} USDC</span><span id="allocation-status">等待行情</span></summary><div id="allocation-plans"></div><p class="chart-note">同一基础币数量对冲；按买入 Ask / 卖出 Bid 逐档测算。买 V / 卖 L 只扣“V 买入页面预计滑点 + L 卖出同数量盘口冲击”；买 L / 卖 V 只扣“L 买入盘口冲击 + V 卖出页面预计滑点”。双腿合计是净价差保护预算，不是平台手续费，也不是每笔固定扣除的 0.1%。观测缺失、过期或超过保护上限时，该方向标记为不可用。数量变化须重新请求 V 报价，低于平台最小订单时跳过，不提高金额；本预览按全局硬上限估算，实际执行还会使用执行区的本次上限。</p></details>
   <div class="utility-grid">
-    <details class="panel settings-panel desk-history-compact" id="execution-history-panel" open><summary>执行历史</summary><div class="desk-table-tools"><span class="muted">点击订单查看详情</span><label class="check-inline"><input type="checkbox" id="desk-history-columns">详细列</label></div><details class="desk-disclosure"><summary>状态说明</summary><p class="chart-note">未平仓置顶，双腿合并展示。自动补查平台成交及手动平仓；费用未齐时显示暂计损益，补齐后更新最终净盈亏。</p></details><button class="secondary" id="history-refresh">刷新记录</button><p id="history-manual-close-feedback" role="status" aria-live="polite" hidden></p><div id="execution-history">尚无执行记录</div></details>
+    <details class="panel settings-panel desk-history-compact" id="execution-history-panel" open><summary>执行历史</summary><div class="history-date-tools" aria-label="历史日期筛选">
+      <label>平仓日期<select id="history-date-range"><option value="all">全部日期</option><option value="today">今天</option><option value="7d">近 7 天</option><option value="30d">近 30 天</option><option value="custom">自定义</option></select></label>
+      <span id="history-custom-dates" hidden><label>开始<input id="history-start-date" type="date" aria-label="开始日期"></label><span aria-hidden="true">至</span><label>结束<input id="history-end-date" type="date" aria-label="结束日期"></label><button id="history-date-apply" type="button" class="secondary">应用</button></span>
+      <span id="history-date-feedback" role="status" aria-live="polite"></span>
+    </div><div class="desk-table-tools"><span class="muted">点击订单查看详情</span><label class="check-inline"><input type="checkbox" id="desk-history-columns">详细列</label></div><details class="desk-disclosure"><summary>状态说明</summary><p class="chart-note">未平仓置顶，双腿合并展示。自动补查平台成交及手动平仓；费用未齐时显示暂计损益，补齐后更新最终净盈亏。</p></details><button class="secondary" id="history-refresh">刷新记录</button><p id="history-manual-close-feedback" role="status" aria-live="polite" hidden></p><div id="execution-history">尚无执行记录</div></details>
 
   <details class="panel support-panel"><summary>数据来源与辅助工具 <span class="muted" id="quality-title">等待数据</span></summary>
   <details class="cost-explainer"><summary>收益口径说明 · 未包含平仓成本与完整资金费</summary><p class="chart-note" id="hedge-cost-note">百分比以多腿开仓名义金额为分母，不依赖下单金额；美元金额按当前测算数量估算，不是成交后的实际利润。收敛毛收益 = 数量 ×（空腿入场价 − 多腿入场价），假设两腿之后在同一价格附近平仓。手续费优先采用官网预计费用与账户核验值。资金费按 Variational 顶部费率和实际周期估算：本腿名义金额 × 该周期费率；正费率按多头支付、空头收取处理，负费率反向。倒计时表示官网显示的距结算时间，估算无需历史记录；实际扣收以平台结算为准。此处仅含 Variational 单腿，未含 Lighter 资金费，也未从上方开仓价差中扣除。</p></details>
@@ -216,7 +225,7 @@
     <details class="settings-subsection " id="entry-policy-settings" open><summary><span>回归基准与入场条件</span><span class="platform-form-meta">整轮收益条件</span></summary>
       <div class="settings-grid">
         <label id="execution-close-target-field"><span>开平仓回归目标</span><select id="execution-close-target"><option value="center">历史中心</option><option value="zero">回归到 0</option></select><small title="开仓计算到此目标的净空间；单开和整轮网格冻结同一目标，平仓共用">旧仓目标保持不变</small></label>
-        <label id="execution-target-window-field"><span>中心统计窗口</span><select id="execution-target-window"><option value="86400">近 24 小时</option><option value="259200">近 3 天</option><option value="604800">近 7 天</option><option value="2592000">近 30 天（5 分钟聚合）</option><option value="7776000">近 90 天（1 小时聚合）</option></select><small title="至少30个有效样本才允许中心入场；新一轮更新中心，已有仓位不漂移">至少 30 个有效样本</small></label>
+        <label id="execution-target-window-field"><span>策略中心统计窗口</span><select id="execution-target-window"><option value="86400">近 24 小时</option><option value="259200">近 3 天</option><option value="604800">近 7 天</option><option value="2592000">近 30 天（5 分钟聚合）</option><option value="7776000">近 90 天（1 小时聚合）</option></select><small title="至少30个有效样本才允许中心入场；新一轮更新中心，已有仓位不漂移">至少 30 个有效样本；与图表范围独立</small></label>
         <label id="min-spread-field"><span>最低预计净回归空间 / bps</span><input id="min-spread" aria-describedby="min-spread-help" type="number" value="5" min="0" step="0.1"><small id="min-spread-help" class="field-help" title="预计回到所选目标，扣完整开平仓成本后至少剩多少；5 bps = 0.05%">扣成本后门槛；5 bps = 0.05%</small></label>
         <label>入场预留 / bps<input id="execution-safety-margin" aria-describedby="execution-safety-margin-help" type="number" value="0" min="0" max="50" step="0.1"><small id="execution-safety-margin-help" class="field-help" title="首腿提交前额外保留；成交后允许消耗，仍守最低净回归空间和等量对冲；0 = 不额外预留">提高首腿前门槛，成交后可消耗；双腿等量。</small></label>
         <label id="execution-entry-mode-field"><span>入场方式</span><select id="execution-entry-mode" aria-describedby="execution-entry-mode-help"><option value="fixed">固定净回归空间门槛</option><option value="adaptive_quantile">自适应历史分位 + 净空间门槛</option><option value="channel">通道触边 + 整轮净收益门槛</option></select><small id="execution-entry-mode-help" class="field-help" title="按相同统计窗口额外检查历史分位，仍须满足最低净回归空间及预留">历史分位模式会额外核验分位门槛。</small></label>
@@ -281,6 +290,35 @@
     <details class="settings-subsection settings-check-section"><summary><span>配置检查结果</span><span class="platform-form-meta">实盘开关仍需单独只读检查</span></summary><p id="preflight-note" class="chart-note"></p></details>
   </details>
   </div>
+  <details class="panel settings-panel" id="config-transfer-settings">
+    <summary><span>备份与迁移</span><span class="muted">加密导出 · 换机恢复</span></summary>
+    <p class="chart-note">加密保存配置、密钥及交易记录。密码遗失无法恢复。</p>
+    <form id="config-export-form" autocomplete="off">
+      <h3>导出备份</h3>
+      <label for="config-export-scope">备份范围<select id="config-export-scope"><option value="positions">配置与交易记录（含未平仓，换机接管）</option><option value="config">仅配置与密钥</option></select></label>
+      <div class="settings-grid">
+        <label for="config-export-password">备份密码<input id="config-export-password" type="password" minlength="12" maxlength="256" autocomplete="new-password" required placeholder="至少 12 个字符"></label>
+        <label for="config-export-confirm">确认密码<input id="config-export-confirm" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label>
+      </div>
+      <button id="config-export-button" type="submit" class="secondary">导出加密备份</button>
+      <p id="config-export-result" class="chart-note" role="status" aria-live="polite"></p>
+    </form>
+    <form id="config-import-form" autocomplete="off">
+      <h3>导入备份</h3>
+      <div class="settings-grid">
+        <label for="config-import-file">备份文件<input id="config-import-file" type="file" accept=".arbbackup" required></label>
+        <label for="config-import-password">备份密码<input id="config-import-password" type="password" minlength="12" maxlength="256" autocomplete="off" required></label>
+      </div>
+      <button id="config-preview-button" type="submit" class="secondary">解密并预览</button>
+      <div id="config-import-preview" hidden>
+        <p id="config-import-summary" class="chart-note"></p>
+        <p class="chart-note">将覆盖配置与密钥，并合并交易记录。新电脑须无未平仓；重启后自动核对导入的未平仓，通过后手动恢复监控。旧电脑须停止自动交易。</p>
+        <button id="config-import-button" type="button" disabled>确认覆盖并导入</button>
+      </div>
+      <p id="config-import-result" class="chart-note" role="status" aria-live="polite"></p>
+    </form>
+    <details class="desk-disclosure"><summary>迁移范围</summary><p class="chart-note">含持仓备份须停止实盘后导出，无需平仓。保留分组、实际成交、原通道和平仓目标及订单防重记录；已平仓记录直接恢复。接管支持 Lighter 主网、Lighter RH、Arcus。行情历史、浏览器登录和钱包插件不迁移。不要两台同时管理同一账户；新电脑也需检查代理端口。</p></details>
+  </details>
   <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
     <div class="settings-shell"><div class="settings-dialog-head"><div><p class="eyebrow">本机设置</p><h2 id="settings-title">设置</h2></div><button id="settings-close" class="secondary" type="button">关闭</button></div><p class="chart-note">保存不会自动开启实盘。</p><div id="settings-dialog-body"></div></div>
   </dialog>
@@ -293,7 +331,7 @@
         <div class="strategy-preview-layout">
           <div class="strategy-preview-controls">
             <label for="channel-method"><span class="field-label">通道类型 <button type="button" class="field-help-icon" aria-expanded="false" data-tooltip="历史分位：有效样本排序取 P10/P90 等分位，少数尖峰通常不会决定边界。反复触碰：多次独立转折形成上下密集区。布林带：均值 ± 标准差倍数。稳健通道：中位数 ± MAD 倍数。固定区间：手动设定边界。通道类型只确定边界，退出目标由交易模式单独决定。" aria-label="通道类型说明">?</button></span><select id="channel-method"><option value="quantile">历史分位通道</option><option value="touches">反复触碰通道</option><option value="bollinger">布林带（均值 ± 标准差）</option><option value="robust">稳健通道（中位数 ± MAD）</option><option value="fixed">固定价差区间</option></select></label>
-            <label for="channel-window" data-channel-stat><span class="field-label">统计窗口 <button type="button" class="field-help-icon" aria-expanded="false" data-tooltip="最近 7 天保留 30 秒原始采样；第 8–30 天存 5 分钟聚合；第 31–90 天存 1 小时聚合。长期中心与通道用统一 5 分钟/1 小时代表值近似统计；触碰仅用最近最多 7 天原始转折。缺失历史需逐步积累，不增加行情请求。" aria-label="统计窗口说明">?</button></span><select id="channel-window"><option value="900">15 分钟</option><option value="1800">30 分钟</option><option value="3600">1 小时</option><option value="21600">6 小时</option><option value="86400">24 小时</option><option value="604800">7 天</option><option value="2592000">30 天（5 分钟聚合）</option><option value="7776000">90 天（1 小时聚合）</option></select></label>
+            <label for="channel-window" data-channel-stat><span class="field-label">策略统计窗口 <button type="button" class="field-help-icon" aria-expanded="false" data-tooltip="用于计算策略中心与通道边界，与图表显示范围独立。最近 7 天保留 30 秒原始采样；第 8–30 天存 5 分钟聚合；第 31–90 天存 1 小时聚合。长期中心与通道用统一 5 分钟/1 小时代表值近似统计；触碰仅用最近最多 7 天原始转折。缺失历史需逐步积累，不增加行情请求。" aria-label="策略统计窗口说明">?</button></span><select id="channel-window"><option value="900">15 分钟</option><option value="1800">30 分钟</option><option value="3600">1 小时</option><option value="21600">6 小时</option><option value="86400">24 小时</option><option value="604800">7 天</option><option value="2592000">30 天（5 分钟聚合）</option><option value="7776000">90 天（1 小时聚合）</option></select><small>用于计算中心与边界，与图表显示范围独立。</small></label>
             <label data-channel-kind="quantile">上边界分位 / %<input id="channel-quantile" type="number" min="50.1" max="99.9" step="0.1" value="90"><small>90 对应下边界 P10、上边界 P90。</small></label>
             <label data-channel-kind="touches">触碰容差 / bps<input id="channel-touch-tolerance" type="number" min="0.1" max="100" step="0.1" value="2"><small>相近转折合并；离开两倍容差再返回，才算新触碰。</small></label>
             <label data-channel-kind="touches">每侧最少独立触碰<input id="channel-touch-count" type="number" min="2" max="50" step="1" value="3"><small>两侧均足够才形成通道；长时间停留只算一次。</small></label>
@@ -310,6 +348,6 @@
       <div class="strategy-preview-footer"><p id="strategy-preview-apply-note" class="chart-note">旧仓全部结束后启用新策略；旧仓目标保持冻结。</p><span id="strategy-preview-error" role="alert"></span><button type="button" id="channel-settings-save">保存并使用通道策略</button></div>
     </div>
   </dialog>
-  <footer>Arbitrage Desk <span>报价仅供参考，以实际成交为准</span><a href="http://127.0.0.1:5002/docs" target="_blank" rel="noreferrer">本机 API 文档 ↗</a><a href="https://docs.variational.io/technical-documentation/api" target="_blank" rel="noreferrer">公开行情说明 ↗</a></footer>
+  <footer>Arbitrage Desk{% if release %} <span title="{{ release.revision or '本机源码' }}">{{ release.version }}</span>{% endif %}<span>报价仅供参考，以实际成交为准</span><a href="http://127.0.0.1:5002/docs" target="_blank" rel="noreferrer">本机 API 文档 ↗</a><a href="https://docs.variational.io/technical-documentation/api" target="_blank" rel="noreferrer">公开行情说明 ↗</a></footer>
 </main>
 </body></html>

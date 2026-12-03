@@ -22,6 +22,7 @@ from src.execution.telemetry import stage, safe_reason
 from src.execution.history import TradeHistory
 from src.execution.close_diagnostics import CloseDiagnostics, quote_snapshot
 from src.execution.opportunity_observer import OpportunityObserver
+from src.execution.quote_evidence import paired_quote_evidence
 from src.execution.hedge_policy import HedgePolicy, completion_limit, completion_edge, unwind_estimate
 from src.execution.window_risk import ExecutionWindowRisk, REASON_LABELS, hedge_failures
 from src.execution.exit_limits import CloseLiquidity
@@ -36,8 +37,10 @@ from src.execution.target_return import completion_target_limit, completion_retu
 from src.execution.precheck import expected_entry_positions
 from src.execution.preparation import readonly_preparation
 from src.execution.position_recovery import position_fingerprint, resume_proof_valid
-from src.strategy.position_routes import PositionRoutesMixin, for_position
+from src.strategy.position_routes import PositionRoutesMixin, for_position, for_entry
 from src.execution.entry_wait import entry_wait_scope, entry_result, entry_call
+from src.execution.close_scheduler import CloseWait, finish_close, close_groups
+from src.execution.entry_scheduler import current_entry, EntryWait, entry_io, finish_entry, entry_groups
 from src.strategy.entry_limits import EntryLimitsMixin
 
 
@@ -135,6 +138,8 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
         self.lock = threading.RLock()
         self._exit_funding_lock = threading.Lock()
         self._exit_funding_cache = {}
+        from src.execution.exit_funding_reads import ExitFundingReads
+        self._exit_funding_reads = ExitFundingReads(self._exit_funding_lock, self._exit_funding_cache)
         self.state_path = Path(config.get('state_path', 'data/hedge_state.json'))
         self.config_path = Path(config['config_path']) if config.get('config_path') else None
         self._config_mtime_ns = self._read_config_mtime()
@@ -152,9 +157,12 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
         self._market_stats_cache = {}
         self._last_position_reconcile_at = 0.0
         self._last_position_reconcile_result = None
+        self._position_account_proofs = {}
+        self._position_reconcile_errors = {}
         self._entry_position_settling = {}
         self.position_monitor = None
         self.entry_wait_callback = None
+        self.close_wait_callback = None
         self._route_trader_pairs = []
         self._entry_route_indices = None
         self.runtime_scope = None
@@ -723,7 +731,9 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
             limit = 0.0
         if not math.isfinite(limit) or limit <= 0:
             return None
-        return max(0.0, limit - self.open_position_notional())
+        task = current_entry()
+        reserved = task.batch.extra_notional(exclude=task) if task is not None else 0.
+        return max(0.0, limit - self.open_position_notional() - reserved)
 
     def entry_notional_cap(self):
         """Return the effective per-entry cap after aggregate exposure room."""
@@ -734,6 +744,10 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
         remaining = self.remaining_open_notional()
         if remaining is not None:
             cap = min(cap, remaining)
+        task = current_entry()
+        target = getattr(task.batch, 'target_remaining', None) if task is not None else None
+        if target is not None:
+            cap = min(cap, max(0., target - sum(t.notional for t in task.batch.tasks if t is not task)))
         return max(0.0, min(cap, self._grid_cap()))
 
     def _adaptive_entry_gate(self, symbol, direction, buy, sell):
@@ -820,7 +834,7 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
     def _save(self):
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_path.with_suffix('.tmp')
-        payload = {'positions': [asdict(p) for p in self.positions],
+        payload = {'positions': self.positions,
                    'daily_trades': self.daily_trades, 'daily_pnl': self.daily_pnl,
                    'last_trade_time': self.last_trade_time, 'day': self.day,
                    'halted_reason': self.halted_reason,
@@ -829,8 +843,16 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                    'route_rollback_guards': self.route_rollback_guards}
         if self.runtime_scope:
             payload['runtime_scope'] = self.runtime_scope
+        # The coordinator owns these values throughout this synchronous save.
+        # Avoid recursively copying every historical position and Python's
+        # chunk-by-chunk JSON writer on each first-fill/close checkpoint.
+        def encode(value):
+            if isinstance(value, Position):
+                return {item.name: getattr(value, item.name) for item in fields(Position)}
+            return value.isoformat()
+        encoded = json.dumps(payload, default=encode, allow_nan=False)
         with tmp.open('w') as out:
-            json.dump(payload, out, default=lambda value: value.isoformat(), allow_nan=False)
+            out.write(encoded)
             out.flush()
             os.fsync(out.fileno())
         os.replace(tmp, self.state_path)
@@ -850,7 +872,10 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                 reasons.append(getattr(trader, 'live_blocker', '交易适配器未通过实盘校验'))
         if self.halted_reason:
             reasons.append(self.halted_reason)
-        if any(p.status not in ('open', 'closed') for p in self.positions):
+        task = current_entry()
+        owned = {t.position.id for t in task.batch.tasks if t.position is not None and t.phase != 'done'} if task else set()
+        if any(p.status not in ('open', 'closed') and not
+               (p.id in owned and p.status in ('pending', 'hedging')) for p in self.positions):
             reasons.append('存在未核对或未接管持仓，禁止新开仓')
         if self.max_daily_loss is not None and any(p.pending_funding_venues for p in self.positions):
             reasons.append('资金费待补，无法核验已启用的每日净亏损限额')
@@ -876,12 +901,14 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
 
     def _quotes(self, symbol, quantity, *, record_stages=True, sizing_books=None):
         from src.common.market_data import age_seconds
+        from src.execution.read_trace import read_phase
         first_label = self._stage_venue_label(self.variational_trader, 'V')
         second_label = self._stage_venue_label(self.lighter_trader, 'L')
         def fetch(name, trader, book=None):
-            with stage(self.history,name,symbol) if record_stages else nullcontext():
-                quote = (trader.quote_from_sizing_book(symbol, quantity, book) if book is not None
-                         else trader.get_executable_quote(symbol, quantity))
+            with read_phase('sized_quote', trader.venue) if not record_stages else nullcontext():
+                with stage(self.history,name,symbol) if record_stages else nullcontext():
+                    quote = (trader.quote_from_sizing_book(symbol, quantity, book) if book is not None
+                             else trader.get_executable_quote(symbol, quantity))
             age = age_seconds(quote.get('updated_at'))
             if (quote.get('executable') is not True or quote.get('symbol') != symbol
                     or quote.get('instrument_type') != 'perpetual'
@@ -945,7 +972,7 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
             return None
         return max(0.0, value)
 
-    def _venue_slippage_bps(self, trader, symbol, quantity, quote):
+    def _venue_slippage_bps(self, trader, symbol, quantity, quote, *, allow_read=True):
         """Return buy/sell impact for an API order-book venue.
 
         The first strategy attribute keeps the historical name
@@ -968,10 +995,12 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                         max(0.0, (1 - bid_vwap / bid) * 10000))
         except (KeyError, TypeError, ValueError, ArithmeticError):
             pass
-        get_book = getattr(trader, 'get_sizing_book', None)
-        if not callable(get_book):
-            return (None, None)
-        book = get_book(symbol)
+        book = quote.get('sizing_book')
+        if book is None:
+            get_book = getattr(trader, 'get_sizing_book', None)
+            if not allow_read or not callable(get_book):
+                return (None, None)
+            book = get_book(symbol)
         from src.common.market_data import age_seconds
         age = age_seconds(book.get('fetched_at')) if isinstance(book, dict) else None
         if age is None or not 0 <= age <= 5:
@@ -1217,10 +1246,12 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                             **{key: timing.get(key) for key in (
                                 'first_submit_ms', 'first_receipt_processing_ms',
                                 'first_receipt_to_second_quote_ms', 'second_quote_ms',
+                                'first_fill_save_ms', 'second_quote_read_ms', 'second_quote_resume_ms',
                                 'second_decision_ms', 'second_submit_ms',
                                 'first_receipt_to_second_send_ms') if timing.get(key) is not None},
                             **{k: receipt.get(k) for k in ('order_id', 'status', 'filled_size', 'average_price', 'fees_usdc', 'funding_usdc', 'fee_basis', 'fee_policy_url',
                                 'raw_status', 'time_in_force', 'limit_price', 'platform_reason_code', 'platform_reason', 'platform_reason_reported',
+                                'platform_status', 'account_check_ms', 'account_check_source',
                                 'receipt_source', 'receipt_path', 'receipt_lookup_ms',
                                 'receipt_ws_ready', 'receipt_rest_started', 'receipt_ws_grace_ms')})
 
@@ -1469,7 +1500,8 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
             plans = allocate(v, book, entry_cap, decimals, self.execution_min_bps(symbol),
                              self.spread_threshold_max, slippage,
                              l['fee_bps'], max_quantity=quantity, edge_model=allocation_edge,
-                             direction_quantity_limits=depth_limits)
+                             direction_quantity_limits=depth_limits,
+                             hedge_buy_slippage_bps=self.slippage_tolerance)
             valid = [p for p in plans if p['available'] and budget_ok[p['direction']] and
                      (fixed_direction is None or p['direction'] == fixed_direction) and
                      not self._route_pause_reason(symbol, p['direction'])]
@@ -1603,10 +1635,8 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
 
     @property
     def parallel_preparation(self):
-        # Preparation calls use the strategy's active two-leg adapters.  Keep
-        # them serial when candidates came from multiple routes so one route
-        # cannot change the adapters while another route is being prepared.
-        return self.parallel_discovery and self.target_return_enabled and not self.multi_route_enabled
+        # for_entry binds each read-only job to its own immutable venue scope.
+        return self.parallel_discovery and self.target_return_enabled
 
     def _discovery_admission(self, symbol, *, preparation=False, pair=None):
         delay, hosts = 0.0, set()
@@ -1620,6 +1650,7 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
             hosts.update(admission['rest_hosts'])
         return {'wait_seconds': delay, 'rest_hosts': tuple(sorted(hosts))}
 
+    @for_entry
     def entry_preparation_admission(self, opportunity):
         return self._discovery_admission(opportunity.symbol, preparation=True)
 
@@ -1635,9 +1666,12 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
         """Changes in exposure, sizing or policy invalidate all prepared plans."""
         return (self.entry_notional_cap(), self.position_size, self.close_target_mode,
                 json.dumps({k: self.config.get(k) for k in
-                            ('trading', 'risk', 'entry_policy', 'close_policy', 'spread_threshold', 'position_policy', 'execution_filters')}, sort_keys=True),
+                            ('trading', 'risk', 'entry_policy', 'close_policy', 'spread_threshold', 'position_policy', 'channel_policy', 'execution_filters')}, sort_keys=True),
+                tuple(tuple(id(trader) for trader in pair) for pair in self._route_trader_pairs),
+                getattr(self, '_entry_route_indices', None),
                 tuple((p.id, p.status, p.variational_size, p.lighter_size) for p in self.positions if p.status != 'closed'))
 
+    @for_entry
     def prepare_entry_candidate(self, opportunity):
         """Read-only sizing; deliberately excludes account settings and submits."""
         key = self.entry_preparation_key()
@@ -1671,15 +1705,38 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
     def execute_prepared_candidate(self, prepared):
         return self.execute_arbitrage(prepared['opportunity'], _prepared=prepared)
 
+    @property
+    def last_execution_submitted(self):
+        task = current_entry()
+        return task.submitted if task is not None else getattr(self, '_last_execution_submitted', False)
+
+    @last_execution_submitted.setter
+    def last_execution_submitted(self, value):
+        task = current_entry()
+        if task is not None:
+            task.submitted = value
+        else:
+            self._last_execution_submitted = value
+
+    def execute_entry_groups(self, prepared, **kwargs):
+        return entry_groups(self, prepared, **kwargs)
+
     def execute_arbitrage(self, opportunity, _retry_requoted=True, _prepared=None):
+        return finish_entry(self._entry_steps_scoped(opportunity, _retry_requoted, _prepared))
+
+    def _entry_steps_scoped(self, opportunity, _retry_requoted=True, _prepared=None):
         # Keep every stage, receipt and terminal result from one attempt
         # together in the history.  This lets the UI show both the total
         # duration and the individual stage timings without guessing from
         # timestamps.
         execution_id = uuid.uuid4().hex[:16]
+        task = current_entry()
+        if task is not None:
+            task.execution_id = execution_id
         watch = self.entry_wait_callback if self.parallel_discovery and any(
             p.status == 'open' and p.symbol != opportunity.symbol for p in self.positions) else None
-        with self.history.execution_scope(execution_id), entry_wait_scope(watch, opportunity.symbol):
+        with self.entry_route(opportunity), self.history.execution_scope(execution_id), \
+                self.history.batch_diagnostics(), entry_wait_scope(watch, opportunity.symbol):
             with self.lock:
                 self.last_execution_submitted = False
                 try:
@@ -1688,10 +1745,14 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                     self.history.append('blocked', symbol=opportunity.symbol, reason=str(exc))
                     return False
                 with expected_entry_positions(evidence):
-                    return self._execute_arbitrage(opportunity, _retry_requoted, _prepared)
+                    return (yield from self._execute_arbitrage_steps(opportunity, _retry_requoted, _prepared))
 
     def _execute_arbitrage(self, opportunity, _retry_requoted=True, _prepared=None):
+        return finish_entry(self._execute_arbitrage_steps(opportunity, _retry_requoted, _prepared))
+
+    def _execute_arbitrage_steps(self, opportunity, _retry_requoted=True, _prepared=None):
         with self.lock:
+            task = current_entry()
             self.last_execution_submitted = False
             if not self.entry_route_allowed(self._active_route_index):
                 return False
@@ -1702,7 +1763,8 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
             if self.daily_trades >= self.max_trades_per_day:
                 self.history.append('blocked', symbol=opportunity.symbol, reason='已达每日尝试次数上限')
                 return False
-            if len([p for p in self.positions if p.status != 'closed']) >= self.max_positions:
+            pending_slots = task.batch.pending_slots(exclude=task) if task is not None else 0
+            if len([p for p in self.positions if p.status != 'closed']) + pending_slots >= self.max_positions:
                 self.history.append('blocked', symbol=opportunity.symbol, reason='已达同时持仓数上限')
                 return False
             aggregate_limit = float(self.max_total_position_notional or 0)
@@ -1723,13 +1785,20 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
             second_receipt = None
             quote_executor = None
             quote_future = None
+            unwind_reads = None
             timing = {}
             current_stage = '提交前检查'
             previous_trade_time = self.last_trade_time
             previous_daily_trades = self.daily_trades
             try:
                 with stage(self.history,'生成双腿计划',opportunity.symbol):
-                    selected, v, l, step = self._prepared_plan(opportunity, _prepared) or self.plan_entry(opportunity)
+                    plan = self._prepared_plan(opportunity, _prepared)
+                    selected, v, l, step = plan or (yield from entry_io(self.plan_entry, opportunity))
+                if task is not None:
+                    task.notional = min(max(selected['variational_notional'], selected['lighter_notional']),
+                                        self.entry_notional_cap())
+                    if task.notional <= 0:
+                        raise ValueError('已达最大总持仓金额上限，首腿未提交')
                 # Re-quote can legitimately flip the profitable direction.
                 # Re-check the history gate on the direction that will
                 # actually be submitted so a UI-approved route cannot be
@@ -1757,6 +1826,8 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                                     edge_basis=selected.get('edge_basis', 'opening_edge'),
                                     target_context=selected.get('target_context'),
                                     target_projection=selected.get('target_projection'),
+                                    quote_evidence=paired_quote_evidence(v, l,
+                                        (self.variational_trader.venue, self.lighter_trader.venue)),
                                     **{k: selected[k] for k in ('direction', 'quantity', 'net_edge_bps',
                                        'estimated_entry_edge_usdc', 'variational_notional', 'lighter_notional')})
                 # These are independent read-only account checks. Run them
@@ -1780,7 +1851,7 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                 leverage_stage = '统一杠杆核验'
                 def leverage_check():
                     with stage(self.history, leverage_stage, opportunity.symbol):
-                        self._ensure_common_leverage(opportunity.symbol)
+                        return self._ensure_common_leverage(opportunity.symbol)
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     futures=[]
                     account_checks = (
@@ -1792,7 +1863,20 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                     for name, trader, side in account_checks:
                         context=copy_context()
                         futures.append(pool.submit(context.run, account_check, name, trader, side))
+                    yield EntryWait(tuple(futures))
                     checked_sizes = [entry_result(future) for future in futures]
+                # Only explicit leverage-setting mode can change the margin
+                # rule after these reads. Refresh its evidence/reservations
+                # once if a setting actually changed; verify_only adds no I/O.
+                if self.leverage_mode != 'verify_only':
+                    leverage_results = yield from entry_io(leverage_check)
+                    if any(isinstance(item, dict) and item.get('changed') is True
+                           for item in leverage_results or ()):
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            futures = [pool.submit(copy_context().run, account_check, name, trader, side)
+                                       for name, trader, side in account_checks]
+                            yield EntryWait(tuple(futures))
+                            checked_sizes = [entry_result(future) for future in futures]
                 if self.parallel_discovery:
                     paired_quantity = min(Decimal(str(quantity)), *(Decimal(str(size)) for size in checked_sizes))
                     if paired_quantity < Decimal(str(quantity)):
@@ -1800,18 +1884,16 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                             trader.resize_entry_precheck(opportunity.symbol, paired_quantity, side)
                         self.history.append('entry_balance_resized', symbol=opportunity.symbol,
                             requested_quantity=quantity, quantity=float(paired_quantity),
+                            capital_requirements=[item for _, trader, _ in account_checks
+                                if callable(evidence := getattr(type(trader), 'entry_capital_evidence', None))
+                                and (item := evidence(trader)) is not None],
                             **({'capital_policy':capital_policy} if capital_policy is not None else {}),
                             reason='按双边可用资金及预留预算统一缩量，随后重新核验同数量报价、最低金额及净收益')
                         quantity = float(paired_quantity)
-                # Leverage is a separate signed account setting on Lighter;
-                # it is deliberately applied only after both accounts pass
-                # the no-existing-exposure checks and before any order submit.
-                if self.leverage_mode != 'verify_only':
-                    leverage_check()
                 if self.parallel_discovery:
                     pre_final_quantity = quantity
                     with stage(self.history, '提交前最终报价', opportunity.symbol):
-                        selected, v, l, step = self.plan_entry(
+                        selected, v, l, step = yield from entry_io(self.plan_entry,
                             opportunity, fixed_quantity=quantity,
                             fixed_direction=selected['direction'], fixed_target=selected.get('target_context'),
                             allow_downsize=True)
@@ -1833,7 +1915,9 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                                         net_edge_bps=selected['net_edge_bps'],
                                         edge_basis=selected.get('edge_basis', 'opening_edge'),
                                         target_context=selected.get('target_context'),
-                                        target_projection=selected.get('target_projection'))
+                                        target_projection=selected.get('target_projection'),
+                                        quote_evidence=paired_quote_evidence(v, l,
+                                            (self.variational_trader.venue, self.lighter_trader.venue)))
                     # Reuse the two existing quote rounds. A still-positive
                     # spread must not hide an unstable hedge-side price.
                     quote_side = 'ask' if direction else 'bid'
@@ -1845,12 +1929,26 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                 # Do not add a second hypothetical price/exit-credit stress
                 # floor here. Keep both adapters' actual order-rule validation.
                 current_stage = '双腿下单参数预检'
+                if task is not None:
+                    if not task.batch.can_start():
+                        return False
+                    if self.daily_trades >= self.max_trades_per_day:
+                        raise ValueError('已达每日尝试次数上限，首腿未提交')
+                    if self.last_trade_time and (datetime.now() - self.last_trade_time).total_seconds() < self.trade_interval_min:
+                        raise ValueError('尚未达到交易间隔，首腿未提交')
+                    task.notional = quantity * max(prices)
+                    for trader, quote in ((self.variational_trader, v), (self.lighter_trader, l)):
+                        trader.refresh_entry_reservation(quantity, quote,
+                            max(0., float(self.slippage_tolerance)) + max(0., float(quote.get('fee_bps') or 0)))
                 validate_first = getattr(self.variational_trader, 'validate_quote_order', None)
                 if callable(validate_first):
                     validate_first(opportunity.symbol, quantity, 'sell' if direction else 'buy', v,
                                    selected['sell_slippage_bps'] if direction else selected['buy_slippage_bps'])
                 self.lighter_trader.validate_quote_order(opportunity.symbol, quantity, 'buy' if direction else 'sell', l,
                                                          selected['buy_slippage_bps'] if direction else selected['sell_slippage_bps'])
+                if self.parallel_discovery and callable(getattr(type(self.lighter_trader), 'arm_entry_hedge_precheck', None)):
+                    self.lighter_trader.arm_entry_hedge_precheck(opportunity.symbol, quantity,
+                        'buy' if direction else 'sell', l, self.hedge_policy.max_delay_seconds)
                 current_stage = self._stage_venue_label(self.variational_trader, 'V') + '提交入场订单'
                 position = Position(opportunity.symbol, 'short' if direction else 'long',
                                     'buy' if direction else 'sell', 0, 0, prices[0], prices[1], datetime.now())
@@ -1861,6 +1959,9 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                 position.entry_target_projection = copy.deepcopy(selected.get('target_projection'))
                 self._grid_attach(position, selected.get('grid_context'), selected['direction'])
                 self.positions.append(position)
+                if task is not None:
+                    task.position = position
+                    task.phase = 'first'
                 self.opportunity_observer.begin(position.id,
                     self._route_guard_key(position.symbol, selected['direction']), quantity)
                 self.last_trade_time = datetime.now()
@@ -1876,13 +1977,18 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                                     quantity=quantity,
                                     reason='首腿提交即冻结平台组合；未知回执禁止切换路线')
                 first_submit_started = time.monotonic()
-                first = entry_call(self.variational_trader.place_order, position.symbol, position.variational_side,
+                first = yield from entry_io(self.variational_trader.place_order, position.symbol, position.variational_side,
                     quantity, price=prices[0], slippage_bps=selected['sell_slippage_bps'] if direction else selected['buy_slippage_bps'],
                     client_order_id=position.id + '-v', quote=v)
                 first_submit_returned = time.monotonic()
                 timing['first_submit_ms'] = round((first_submit_returned - first_submit_started) * 1000, 3)
                 first_receipt = first
                 filled = self._fill(first, quantity)
+                if task is not None and filled:
+                    task.phase = 'hedge'
+                if filled and callable(getattr(type(self.lighter_trader), 'activate_entry_hedge_precheck', None)):
+                    self.lighter_trader.activate_entry_hedge_precheck(position.symbol, filled,
+                        'buy' if direction else 'sell')
                 first_venue = self._venue_name(self.variational_trader, 'variational')
                 first_receipt_returned = time.monotonic()
                 self._record_receipt('entry_receipt', position, first_venue, first,
@@ -1903,7 +2009,7 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                         self.history.append('accounting_pending', symbol=position.symbol,
                                             position_id=position.id, venue=first_venue,
                                             reason='首腿已成交但费用回执未知，未继续提交第二腿')
-                        return self._unwind(position, category='accounting')
+                        return (yield from self._entry_unwind_steps(position, category='accounting'))
                     self.daily_pnl -= fee
                     position.entry_fees_usdc = (position.entry_fees_usdc or 0.0) + fee
                     position.realized_pnl_usdc = (position.realized_pnl_usdc or 0.0) - fee
@@ -1927,19 +2033,23 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                             first.get('status') in ('rejected', 'canceled') and
                             'RFQ 已变化' in retry_reason and '未提交' in retry_reason):
                         position.status = 'closed'
-                        self.last_trade_time = previous_trade_time
-                        self.daily_trades = previous_daily_trades
+                        if task is None:
+                            self.last_trade_time = previous_trade_time
+                            self.daily_trades = previous_daily_trades
+                        else:
+                            self.daily_trades -= 1
+                            task.position = None
                         self._save()
                         self.history.append('requote_retry', symbol=opportunity.symbol,
                                             reason='V 表单准备刷新 RFQ；未点击提交，重新核算双腿价差')
-                        return self._execute_arbitrage(opportunity, _retry_requoted=False)
+                        return (yield from self._execute_arbitrage_steps(opportunity, _retry_requoted=False))
                     position.status = 'closed'
                     self._save()
                     return False
                 # Partial first fills can violate the other venue's lot size: unwind.
                 if Decimal(str(filled)) % step:
                     self._save()
-                    return self._unwind(position, reason='首腿部分成交数量不符合第二腿数量步长', category='quantity')
+                    return (yield from self._entry_unwind_steps(position, reason='首腿部分成交数量不符合第二腿数量步长', category='quantity'))
                 # Requote after first fill. A quote for a different size cannot be reused.
                 current_stage = self._stage_venue_label(self.lighter_trader, 'L') + '提交对冲订单'
                 # After a confirmed fill, the return floor determines how
@@ -1961,11 +2071,17 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                 timing['first_receipt_to_second_quote_ms'] = round(
                     (quote_started - first_receipt_returned) * 1000, 3)
                 quote_executor = ThreadPoolExecutor(max_workers=1)
-                quote_future = quote_executor.submit(
-                    copy_context().run, self._quotes, position.symbol, filled)
+                def read_hedge_quotes():
+                    started = time.monotonic()
+                    quotes = self._quotes(position.symbol, filled)
+                    finished = time.monotonic()
+                    return quotes, (finished - started) * 1000, finished
+                quote_future = quote_executor.submit(copy_context().run, read_hedge_quotes)
                 # Keep the first-fill receipt durable, but overlap its local
                 # snapshot with the already-started independent quote reads.
+                save_started = time.monotonic()
                 self._save()
+                timing['first_fill_save_ms'] = round((time.monotonic() - save_started) * 1000, 3)
                 for hedge_attempt in range(self.second_leg_retries + 1):
                     if time.monotonic() >= hedge_deadline:
                         self.history.append('hedge_leg_skipped', symbol=position.symbol,
@@ -1973,16 +2089,22 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                             first_submit_ms=timing.get('first_submit_ms'),
                             first_receipt_processing_ms=timing.get('first_receipt_processing_ms'),
                             first_receipt_to_second_quote_ms=timing.get('first_receipt_to_second_quote_ms'))
-                        return self._unwind(position, category='timeout')
+                        return (yield from self._entry_unwind_steps(position, category='timeout'))
                     if hedge_attempt == 0 and quote_future is not None:
-                        first_quote, second_quote = entry_result(quote_future)
+                        yield EntryWait((quote_future,))
+                        quotes, read_ms, finished = entry_result(quote_future)
+                        first_quote, second_quote = quotes
                         quote_returned = time.monotonic()
                         timing['second_quote_ms'] = round((quote_returned - quote_started) * 1000, 3)
+                        timing['second_quote_read_ms'] = round(read_ms, 3)
+                        timing['second_quote_resume_ms'] = round((quote_returned - finished) * 1000, 3)
                     else:
                         retry_quote_started = time.monotonic()
-                        first_quote, second_quote = self._quotes(position.symbol, filled)
+                        first_quote, second_quote = yield from entry_io(self._quotes, position.symbol, filled)
                         quote_returned = time.monotonic()
                         timing['second_quote_ms'] = round((quote_returned - retry_quote_started) * 1000, 3)
+                        timing.pop('second_quote_read_ms', None)
+                        timing.pop('second_quote_resume_ms', None)
                     second_price = float(second_quote['ask'] if direction else second_quote['bid'])
                     window_ms = (time.monotonic() - hedge_started) * 1000
                     entry_cap = float(selected.get('cap_usdc', self.entry_notional_cap()))
@@ -2035,6 +2157,14 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                     decision_finished = time.monotonic()
                     timing['second_decision_ms'] = round((decision_finished - quote_returned) * 1000, 3)
                     timing['first_receipt_to_second_send_ms'] = None
+                    will_hedge = within_bound and timely and profitable and within_cap
+                    will_retry = timely and hedge_attempt < self.second_leg_retries
+                    if not will_hedge and not will_retry:
+                        # The coordinator has committed to unwind a known
+                        # fill. Overlap the SAME required reads with decision
+                        # and skip-event persistence, before rollback saves.
+                        unwind_reads = CloseRetryReads()
+                        self._start_entry_unwind_reads(position, unwind_reads)
                     self.history.append('hedge_decision', symbol=position.symbol, position_id=position.id,
                         observed_price=second_price, protected_bound=bound, price_budget_bound=price_budget,
                         hedge_edge_usdc=net, net_edge_bps=net_bps, hedge_min_net_bps=hedge_minimum,
@@ -2044,11 +2174,16 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                         entry_reserve_bps=self.execution_safety_margin_bps, base_min_edge_bps=self.spread_threshold_min,
                         edge_basis='target_return' if position.entry_target else 'opening_edge',
                         target_context=position.entry_target, target_projection=position.entry_target_projection,
+                        quote_evidence=paired_quote_evidence(first_quote, second_quote,
+                            (self.variational_trader.venue, self.lighter_trader.venue)),
                         unwind_pnl_estimate_usdc=unwind_pnl, attempt=hedge_attempt + 1,
                         first_submit_ms=timing.get('first_submit_ms'),
                         first_receipt_processing_ms=timing.get('first_receipt_processing_ms'),
                         first_receipt_to_second_quote_ms=timing.get('first_receipt_to_second_quote_ms'),
                         second_quote_ms=timing.get('second_quote_ms'),
+                        first_fill_save_ms=timing.get('first_fill_save_ms'),
+                        second_quote_read_ms=timing.get('second_quote_read_ms'),
+                        second_quote_resume_ms=timing.get('second_quote_resume_ms'),
                         second_decision_ms=timing.get('second_decision_ms'),
                         decision=('hedge' if within_bound and timely and profitable and within_cap
                                   else 'recheck' if timely and hedge_attempt < self.second_leg_retries else 'unwind'),
@@ -2081,12 +2216,19 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                         second_quote_ms=timing.get('second_quote_ms'),
                         second_decision_ms=timing.get('second_decision_ms'),
                         first_receipt_to_second_send_ms=timing.get('first_receipt_to_second_send_ms'))
-                    return self._unwind(position, category=category)
+                    return (yield from self._entry_unwind_steps(position, category=category,
+                                                               initial_reads=unwind_reads))
                 second_quote = dict(second_quote, submit_deadline_monotonic=hedge_deadline)
+                if task is not None:
+                    try:
+                        self.lighter_trader.refresh_entry_reservation(filled, second_quote,
+                            max(0., second_slippage) + max(0., float(second_quote.get('fee_bps') or 0)))
+                    except ValueError as exc:
+                        return (yield from self._entry_unwind_steps(position, reason=safe_reason(exc), category='balance'))
                 second_submit_started = time.monotonic()
                 timing['first_receipt_to_second_send_ms'] = round(
                     (second_submit_started - first_receipt_returned) * 1000, 3)
-                second = entry_call(self.lighter_trader.place_order, position.symbol, position.lighter_side,
+                second = yield from entry_io(self.lighter_trader.place_order, position.symbol, position.lighter_side,
                     filled, price=second_price, slippage_bps=max(0, min(second_slippage,
                         ((bound / second_price - 1) if direction else (1 - bound / second_price)) * 10000)),
                     client_order_id=position.id + '-l', quote=second_quote)
@@ -2110,17 +2252,17 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                         self.history.append('accounting_pending', symbol=position.symbol,
                                             position_id=position.id, venue=second_venue,
                                             reason='第二腿已成交但费用回执未知，未确认双腿账务')
-                        return self._unwind(position, category='accounting')
+                        return (yield from self._entry_unwind_steps(position, category='accounting'))
                     self.daily_pnl -= fee
                     position.entry_fees_usdc = (position.entry_fees_usdc or 0.0) + fee
                     position.realized_pnl_usdc = (position.realized_pnl_usdc or 0.0) - fee
                 self._save()
                 if abs(position.variational_size - position.lighter_size) > 1e-12:
                     receipt_reason = safe_reason(ValueError(second['error'])) if second.get('error') else ''
-                    return self._unwind(position, reason='第二腿回执 ' + str(second.get('status') or '未知')
+                    return (yield from self._entry_unwind_steps(position, reason='第二腿回执 ' + str(second.get('status') or '未知')
                                         + '，两腿实际成交数量不一致' + ('；' + receipt_reason if receipt_reason else ''),
                                         category=('partial_fill' if position.lighter_size > 0 else
-                                                  'zero_fill' if second.get('status') in ('canceled', 'filled', 'partial') else 'rejected'))
+                                                  'zero_fill' if second.get('status') in ('canceled', 'filled', 'partial') else 'rejected')))
                 position.status = 'open'
                 # Order terminal pushes can lead the REST account view. Only
                 # this process's newly confirmed paired fills get a bounded
@@ -2206,6 +2348,8 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                 return False
 
             finally:
+                if unwind_reads is not None:
+                    unwind_reads.__exit__()
                 if position is not None:
                     self.opportunity_observer.outcome(position.id, position.status,
                         reason_code=position.rollback_category, stage=current_stage)
@@ -2223,14 +2367,43 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                     for trader in (self.variational_trader, self.lighter_trader):
                         trader.release_entry_precheck()
 
-    def _unwind(self, position, reason=None, category=None):
+    def _entry_unwind_steps(self, position, reason=None, category=None, *, initial_reads=None):
+        task = current_entry()
+        if task is not None:
+            task.phase = 'unwind'
+        if current_entry() is None:
+            return self._unwind(position, reason, category, initial_reads=initial_reads)
+        return (yield from self._entry_unwind_close_steps(position, reason, category,
+                                                        initial_reads=initial_reads))
+
+    def _start_entry_unwind_reads(self, position, reads):
+        if (not self.halted_reason and position.status not in ('closed', 'reconcile_required')
+                and not position.close_attempts):
+            if reads.initial_started is None:
+                reads.initial_started = time.monotonic()
+            for leg in self._close_legs(position):
+                if callable(getattr(type(leg[1]), 'prepare_close_retry', None)):
+                    reads.start(position, leg, quote=True)
+                    reads.initial.add(leg[0])
+
+    def _entry_unwind_close_steps(self, position, reason=None, category=None, *, initial_reads=None):
         position.rollback_category = category or position.rollback_category or 'unknown'
-        if reason:
-            self.history.append('entry_rollback', symbol=position.symbol, position_id=position.id, reason=reason,
-                                reason_code=position.rollback_category)
-        self._record_route_rollback(position)
-        self.close_position(position, reason='第二腿未成对·回补第一腿')
+        with (nullcontext(initial_reads) if initial_reads is not None else CloseRetryReads()) as reads:
+            # Known entry fills already commit this group to reduce-only
+            # recovery. Start required reads before local rollback bookkeeping;
+            # only the coordinator may validate their results or send an intent.
+            self._start_entry_unwind_reads(position, reads)
+            if reason:
+                self.history.append('entry_rollback', symbol=position.symbol, position_id=position.id,
+                                    reason=reason, reason_code=position.rollback_category)
+            self._record_route_rollback(position)
+            yield from self._close_position_steps_scoped(position, '第二腿未成对·回补第一腿',
+                                                         initial_reads=reads)
         return False
+
+    def _unwind(self, position, reason=None, category=None, *, initial_reads=None):
+        return finish_close(self._entry_unwind_close_steps(position, reason, category,
+                                                         initial_reads=initial_reads))
 
     def _close_client_order_id(self, position, name):
         """Build a short, unique reduce-only client id for every venue.
@@ -2275,6 +2448,8 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                 now - self._last_position_reconcile_at < max(0.0, float(min_interval_seconds))):
             return 'unavailable' if self._last_position_reconcile_result == 'unavailable' else 'throttled'
         self._last_position_reconcile_at = now
+        self._position_account_proofs.clear()
+        unavailable = False
         groups = {}
         for item in active:
             groups.setdefault(item.symbol, []).append(item)
@@ -2305,12 +2480,13 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                 # Do not place a reduce-only order on a stale or failed
                 # snapshot.  The next monitor tick can retry the read.
                 self._last_position_reconcile_result = 'unavailable'
-                if not getattr(self, '_position_reconcile_error_logged', False):
-                    self._position_reconcile_error_logged = True
+                if now - self._position_reconcile_errors.get(position.symbol, -10) >= 5:
+                    self._position_reconcile_errors[position.symbol] = now
                     self.history.append_diagnostic('position_reconcile_failed', symbol=position.symbol,
                                                    position_id=position.id, reason=type(exc).__name__)
-                return 'unavailable'
-            self._position_reconcile_error_logged = False
+                unavailable = True
+                continue
+            self._position_reconcile_errors.pop(position.symbol, None)
             expected = (
                 (sum(float(p.variational_size or 0) for p in group), self._snapshot_side(position.variational_side)),
                 (sum(float(p.lighter_size or 0) for p in group), self._snapshot_side(position.lighter_side)),
@@ -2341,6 +2517,7 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
             if not mismatches:
                 for peer in group:
                     self._entry_position_settling.pop(peer.id, None)
+                    self._position_account_proofs[peer.id] = (now, self._account_group_identity(group))
                 continue
             if possibly_lagging and any(now < self._entry_position_settling.get(peer.id, 0) for peer in group):
                 # Pause all account-dependent actions while asking for a new
@@ -2349,7 +2526,8 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                 if monitor:
                     monitor.refresh_accounts(position.symbol)
                 self._last_position_reconcile_result = 'unavailable'
-                return 'unavailable'
+                unavailable = True
+                continue
             both_flat = all(quantity is not None and quantity <= 1e-8
                             for quantity in actual_quantities)
             position.status = 'reconcile_required'
@@ -2375,8 +2553,37 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                                     fetched_at=s.get('fetched_at') if isinstance(s, dict) else None)
                                     for qty, s in zip(actual_quantities, snapshots)])
             return 'halted'
-        self._last_position_reconcile_result = 'ok'
-        return 'ok'
+        self._last_position_reconcile_result = 'unavailable' if unavailable else 'ok'
+        return self._last_position_reconcile_result
+
+    @staticmethod
+    def _account_group_identity(group):
+        return tuple(sorted((p.id, p.status, p.variational_venue, p.lighter_venue,
+                             p.variational_side, p.lighter_side,
+                             p.variational_size, p.lighter_size) for p in group))
+
+    def position_account_ready(self, position):
+        """A failed peer read cannot authorize or block this verified group."""
+        proof = self._position_account_proofs.get(position.id)
+        if self.halted_reason or position.status != 'open' or proof is None:
+            return False
+        group = [p for p in self.positions if p.symbol == position.symbol and p.status == 'open']
+        if not 0 <= time.monotonic()-proof[0] <= 5 or proof[1] != self._account_group_identity(group):
+            return False
+        if self.position_monitor:
+            try:
+                snapshots = self.position_monitor.accounts(position.symbol)
+                for name, snapshot in zip(('variational', 'lighter'), snapshots):
+                    expected = sum(float(getattr(p, name+'_size')) for p in group)
+                    actual = float(snapshot['qty'])
+                    if (not math.isfinite(actual) or actual < 0 or
+                            abs(actual-expected) > max(1e-8, expected*1e-6) or
+                            actual > 1e-8 and self._snapshot_side(snapshot.get('side')) !=
+                            self._snapshot_side(getattr(position, name+'_side'))):
+                        return False
+            except Exception:
+                return False
+        return True
 
     def _single_leg_snapshot(self, position):
         """Return the one real remaining leg when the other account is flat."""
@@ -2521,6 +2728,12 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
         return 'blocked'
 
     def close_position(self, position, reason=None):
+        return finish_close(self._close_position_steps_scoped(position, reason))
+
+    def close_positions(self, candidates, **kwargs):
+        return close_groups(self, candidates, **kwargs)
+
+    def _close_position_steps_scoped(self, position, reason=None, *, initial_reads=None):
         with self.lock:
             if self.halted_reason or position.status in ('closed', 'reconcile_required'):
                 return False
@@ -2531,11 +2744,15 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                 position.status = 'reconcile_required'
                 self._save()
                 return False
-            with self.position_route(position):
-                return self._close_position(position, reason)
+            with self.position_route(position), self.history.batch_diagnostics(), \
+                    entry_wait_scope(self.close_wait_callback, position.symbol):
+                return (yield from self._close_position_steps(position, reason, initial_reads=initial_reads))
 
     def _close_position(self, position, reason=None):
-        with self.lock, CloseRetryReads() as retry_reads:
+        return finish_close(self._close_position_steps(position, reason))
+
+    def _close_position_steps(self, position, reason=None, *, initial_reads=None):
+        with self.lock, (nullcontext(initial_reads) if initial_reads is not None else CloseRetryReads()) as retry_reads:
             if self.halted_reason or position.status in ('closed', 'reconcile_required'):
                 return False
             try:
@@ -2546,44 +2763,69 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                 self._save()
                 return False
             exit_plan = None
+            # Include overlapped account preparation in the execution timing;
+            # moving reads earlier must not merely hide their duration.
+            close_started = position.close_started_time or datetime.now()
             resuming_exit = bool(position.close_started_time and self._exit_has_fills(position))
             if position.grid_cycle_id and reason == '网格逐层净收益退出' and not resuming_exit:
                 try:
-                    exit_plan = self._grid_exit_estimate(position)
+                    exit_plan = yield from self._close_profit_read_steps(
+                        position, self._grid_exit_estimate, retry_reads)
                 except Exception:
                     return False
                 if not self._grid_profit_ok(exit_plan):
                     return False
             if not position.grid_cycle_id and reason in NORMAL_EXIT_REASONS and not resuming_exit:
                 try:
-                    exit_plan = self._single_exit_estimate(position)
+                    exit_plan = yield from self._close_profit_read_steps(
+                        position, self._single_exit_estimate, retry_reads)
                 except Exception as exc:
                     self._defer_profit_exit(position, '发送前净盈利核验不可用：' + safe_reason(exc))
                     return False
                 if not self._single_profit_ok(exit_plan):
                     self._defer_profit_exit(position, '发送前净盈利未达标', exit_plan)
                     return False
-                self._record_close_diagnostic(position, reason, exit_plan, allowed=True)
             elif reason in ('最长持仓保护', '单笔亏损保护'):
                 self._record_close_diagnostic(position, reason, None, allowed=True)
-            close_started = position.close_started_time or datetime.now()
             position.close_started_time = close_started
             if reason:
                 position.close_reason = reason
             position.status = 'closing'
-            self._save()
+            # The batch checkpoint below includes status AND every client id.
+            # A resumed attempt still persists its transition before validation.
             if legs and any(position.close_attempts.get(name, 0) for name, _, _, _ in legs):
+                self._save()
                 try:
-                    self._verify_close_retry(position, legs, retry_reads, prepare_quotes=exit_plan is None)
+                    yield from self._verify_close_retry_steps(position, legs, retry_reads, prepare_quotes=exit_plan is None)
                 except Exception as exc:
                     self.halted_reason = '平仓重试受阻：' + safe_reason(exc)
                     position.status = 'reconcile_required'
                     self._save()
                     return False
+            elif retry_reads.initial:
+                for leg in legs:
+                    if leg[0] not in retry_reads.initial:
+                        continue
+                    try:
+                        yield from self._verify_close_accounts_steps(position, [leg], retry_reads)
+                    except Exception:
+                        # An early REST snapshot can lag a confirmed entry
+                        # fill. Failed speculation is never authorization or
+                        # a new permanent blocker: the normal transport must
+                        # perform its full fresh account/order validation.
+                        retry_reads.proofs.pop(leg[0], None)
             while legs:
+                if self.halted_reason:
+                    position.status = 'reconcile_required'
+                    self._save()
+                    return False
                 failures, batch_filled = [], 0
                 try:
-                    for job, receipt, error in self._parallel_close_batch(position, legs, exit_plan, retry_reads):
+                    for event in self._parallel_close_steps(position, legs, exit_plan, retry_reads):
+                        if isinstance(event, CloseWait):
+                            yield event
+                            continue
+                        job, receipt, error = event
                         name, trader, side, size, client_id, attempt = job
                         try:
                             if error:
@@ -2605,7 +2847,7 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                         position.close_started_time = None
                         position.close_reason = None
                         self.history.append('grid_exit_deferred' if position.grid_cycle_id else 'profit_exit_deferred', symbol=position.symbol,
-                            position_id=position.id, reason='双腿发送前报价已失效；重新等待净盈利退出条件')
+                            position_id=position.id, reason='双腿发送前复核未通过；重新等待净盈利退出条件：' + safe_reason(exc))
                         self._save()
                         return False
                     failures.append(type(exc).__name__)
@@ -2617,6 +2859,10 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                 legs = self._close_legs(position)
                 if not legs:
                     break
+                if self.halted_reason:
+                    position.status = 'reconcile_required'
+                    self._save()
+                    return False
                 if exit_plan and not batch_filled:
                     # With no fills, re-evaluate whole-trade profitability.
                     # A peer fill instead commits us to reducing the residual.
@@ -2629,7 +2875,7 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
                     self._save()
                     return False
                 try:
-                    self._verify_close_retry(position, legs, retry_reads)
+                    yield from self._verify_close_retry_steps(position, legs, retry_reads)
                 except Exception as exc:
                     self.halted_reason = '平仓重试受阻：' + safe_reason(exc)
                     position.status = 'reconcile_required'
@@ -2999,6 +3245,7 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
             'grid_layer': position.grid_layer + 1 if position.grid_layer is not None else None,
             'grid_entry_net_bps': position.grid_entry_net_bps,
             'entry_target': copy.deepcopy(position.entry_target),
+            'entry_target_projection': copy.deepcopy(position.entry_target_projection),
             'target_entry_net_bps': position.target_entry_net_bps,
             'symbol': position.symbol,
             'status': position.status,
@@ -3030,6 +3277,7 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
             'pending_funding_venues': list(position.pending_funding_venues),
             'pending_fee_venues': list(position.pending_fee_venues),
             'funding_settlements': dict(position.funding_settlements),
+            'entry_fees_usdc': position.entry_fees_usdc,
             'hedge_status': ('paired' if position.entry_size_variational and position.entry_size_lighter
                             else 'single_leg_recovered'),
         }
@@ -3187,6 +3435,7 @@ class ArbitrageStrategy(EntryLimitsMixin, PositionRoutesMixin, TargetReturnMixin
             'grid_layer': position.grid_layer + 1 if position.grid_layer is not None else None,
             'grid_entry_net_bps': position.grid_entry_net_bps,
             'entry_target': copy.deepcopy(position.entry_target),
+            'entry_target_projection': copy.deepcopy(position.entry_target_projection),
             'target_entry_net_bps': position.target_entry_net_bps,
             'status': position.status,
             'open_time': position.open_time.isoformat(),

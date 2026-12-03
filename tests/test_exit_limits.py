@@ -2,7 +2,7 @@ import copy
 import unittest
 from unittest.mock import patch
 
-from src.execution.exit_limits import CloseLiquidity, allocate_close_movement
+from src.execution.exit_limits import CloseLiquidity, allocate_close_movement, allocate_close_profit
 
 
 def legs():
@@ -22,6 +22,36 @@ def movement_cost(plans):
 
 
 class ExitLimitsTests(unittest.TestCase):
+    def test_profit_room_can_improve_both_limits_without_crossing_any_slippage_cap(self):
+        plans = legs()
+        before = movement_cost(plans)
+        allocate_close_profit(plans, 10, .03)
+        self.assertGreater(plans['a']['slippage_bps'], 4)
+        self.assertGreater(plans['b']['slippage_bps'], 5)
+        self.assertLessEqual(movement_cost(plans) - before, .03 * .9 + 1e-12)
+        self.assertTrue(all(p['slippage_bps'] <= 10 for p in plans.values()))
+
+    def test_profit_room_respects_large_fee_and_bps_profit_floors(self):
+        plans = legs()
+        plans['a']['fee_bps'] = 100
+        plans['b']['fee_bps'] = 200
+        before = movement_cost(plans)
+        allocate_close_profit(plans, 10, .0001, minimum_bps=500)
+        cost = movement_cost(plans) - before
+        self.assertGreater(cost, 0)
+        self.assertLess(cost, .0001)
+        self.assertGreaterEqual(plans['b']['bound'], 101 * (1 - 10 / 10000))
+
+    def test_no_profit_room_changes_nothing_and_excess_room_stops_at_both_caps(self):
+        for margin in (0, -1, float('nan')):
+            plans = legs()
+            before = copy.deepcopy(plans)
+            allocate_close_profit(plans, 10, margin)
+            self.assertEqual(plans, before)
+        plans = legs()
+        allocate_close_profit(plans, 10, 100)
+        self.assertEqual([p['slippage_bps'] for p in plans.values()], [10, 10])
+
     def test_less_liquid_leg_receives_existing_allowance_with_same_total_cost(self):
         plans = legs()
         previous = movement_cost(plans)

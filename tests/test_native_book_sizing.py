@@ -73,6 +73,52 @@ class NativeBookSizingTests(unittest.TestCase):
             trader.get_sizing_book = read
         self.assertEqual(self.s.plan_entry(self.op)[0]['quantity'], 1)
 
+    def test_hedge_amount_headroom_keeps_equal_quantity_and_reuses_current_books(self):
+        self.a.price, self.b.price = 100.01, 100
+        self.s.position_size, self.s.slippage_tolerance = 100.05, 10
+        self.s.spread_threshold_min = 0
+        self.s.hedge_policy = self.s.hedge_policy.__class__(0, 5, 2, 900)
+        op = ArbitrageOpportunity('BTC', 100.01, 100, 1, 'variational_higher', 0, datetime.now())
+        plan, a, b, _ = self.s.plan_entry(op)
+        self.assertEqual(plan['quantity'], .999)
+        self.assertEqual((a['size'], b['size']), (.999, .999))
+        self.assertLessEqual(plan['protected_notional'], 100.05)
+        self.assertGreater(plan['net_edge_bps'], 0)
+        self.assertEqual((self.a.book_reads, self.b.book_reads), (1, 1))
+        self.assertEqual((self.a.reads, self.b.reads), (0, 0))
+
+    def test_profitable_second_buy_inside_hard_limit_does_not_hit_amount_cap(self):
+        self.a.price, self.b.price = 100.01, 100
+        self.s.position_size, self.s.slippage_tolerance = 100.05, 10
+        self.s.config['entry_policy'] = dict(calculation_version=2, funding_reserve_bps=0)
+        self.s.close_target_mode = 'center'
+        self.s._target_policy_stats = lambda symbol, direction: dict(
+            center_bps=-30 if direction == 'sell_variational' else 30, samples=100)
+        original = self.a.place_order
+        def filled_first(*args, **kwargs):
+            receipt = original(*args, **kwargs)
+            self.b.price = 100.08
+            return receipt
+        self.a.place_order = filled_first
+        op = ArbitrageOpportunity('BTC', 100.01, 100, 1, 'variational_higher', 0, datetime.now())
+        self.assertTrue(self.s.execute_arbitrage(op))
+        self.assertEqual((self.a.sends[0][2], self.b.sends[0][2]), (.999, .999))
+        self.assertLessEqual(self.b.sends[0][2] * self.b.sends[0][3], 100.05)
+        self.assertEqual(self.s.positions[0].status, 'open')
+        self.assertEqual((self.a.reads, self.b.reads), (1, 1))
+
+    def test_hedge_amount_headroom_below_minimum_blocks_before_accounts_or_orders(self):
+        self.a.price, self.b.price = 100.01, 100
+        self.s.position_size, self.s.slippage_tolerance = 100.05, 10
+        self.s.spread_threshold_min = 0
+        self.s.hedge_policy = self.s.hedge_policy.__class__(0, 5, 2, 900)
+        self.a.minimum = 1
+        op = ArbitrageOpportunity('BTC', 100.01, 100, 1, 'variational_higher', 0, datetime.now())
+        with self.assertRaisesRegex(ValueError, '最小下单'):
+            self.s.plan_entry(op)
+        self.assertFalse(self.a.sends or self.b.sends)
+        self.assertEqual((self.a.reads, self.b.reads), (0, 0))
+
     def test_same_valid_plan_uses_two_books_instead_of_three(self):
         class LegacyBookTrader(BookTrader):
             quote_from_sizing_book = None

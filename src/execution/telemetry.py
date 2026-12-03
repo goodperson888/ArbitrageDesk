@@ -57,6 +57,14 @@ def rejection_quote(events, rejection):
     return max(batch, key=lambda event: event['detail']['net_edge_bps'], default=None)
 
 SAFE_MARKET_REASONS = frozenset([
+    'Arcus 全账户持仓集合缺失', 'Arcus 账户读取期间状态已变化，请重新核对',
+    'Lighter 账户持仓集合缺失', 'Lighter 账户身份未确认',
+    '账户有执行中订单，等待持仓重新核验', '账户读取期间状态已变化，请重新核对',
+    '同账户有未确认提交，禁止发送下一组平仓',
+    '同账户有未确认提交，禁止继续发送订单',
+    '已停止新开仓，首腿未发送',
+    '本组及其他在途组的合计额度不足，禁止重复使用余额',
+    '其他在途组已预占可用额度，本组暂不提交',
     '行情后台校时中，等待可靠时间源',
     '行情校时已过期，等待后台校准', '行情接收时间无效，等待新报价',
     '只读请求等待超时，稍后重试', '账户快照已有读取任务，等待后台重试',
@@ -73,6 +81,7 @@ SAFE_MARKET_REASONS = frozenset([
 # them visible in the UI so an account precheck is not confused with a quote
 # failure; raw SDK/browser exception text remains masked below.
 SAFE_EXECUTION_REASONS = frozenset([
+    '第二腿账户凭据已过期或变化，首腿未提交',
     '当前平台不支持资金预算预检，首腿未提交','资金预留后额度不足，首腿未提交',
     '账户资金预算依据无效，首腿未提交','已达到最大同时持仓组数，首腿未提交',
     '资金预算与本次订单不匹配，首腿未提交','资金预算缺少执行身份，首腿未提交',
@@ -163,6 +172,9 @@ def safe_reason(exc):
     import httpx
     from src.common.rate_limit import RateLimitError, DiscoveryThrottleError
     from src.common.discovery import DiscoveryCooldownError
+    from src.common.read_gateway import GatewayChallengeError
+    if isinstance(exc, GatewayChallengeError):
+        return str(exc)
     if isinstance(exc, (RateLimitError, DiscoveryThrottleError, DiscoveryCooldownError)):
         return str(exc)
     for error, reason in ((httpx.PoolTimeout, '等待可用连接超时（PoolTimeout）'),
@@ -171,6 +183,15 @@ def safe_reason(exc):
         if isinstance(exc, error):
             return reason
     message=str(exc)
+    if message in ('净盈利检查等待完整资金费记录', '资金费金额无效，暂不主动平仓',
+                   'Arcus 等待共享账户读取超时，原请求仍在进行',
+                   '净盈利检查等待已核验的开仓费用', '净盈利检查等待足量盘口、费率或执行预算',
+                   '资金费读取超时，等待后台重试', '资金费账户查询授权不可用',
+                   '平仓报价执行窗口已过期，等待新报价', '平仓测算报价过期，等待重新核验净盈利'):
+        return message
+    if (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 503
+            or message == '行情请求失败: HTTP 503'):
+        return '平台服务暂不可用（HTTP 503，可能正在维护），等待恢复'
     tick_error = re.search(r"validation error on field 'price': ([0-9.eE+-]{1,40}) is not a multiple of tick size ([0-9.eE+-]{1,40}) for its price tier", message)
     if tick_error:
         return f'订单价格 {tick_error[1]} 不符合该价格档最小变动单位 {tick_error[2]}'
@@ -180,7 +201,7 @@ def safe_reason(exc):
     submit_prefix='提交前账户检查失败，未发送订单：'
     if message.startswith(submit_prefix):
         detail = message[len(submit_prefix):]
-        if detail in SAFE_EXECUTION_REASONS or re.fullmatch(
+        if detail in SAFE_EXECUTION_REASONS or detail in SAFE_MARKET_REASONS or re.fullmatch(
                 r'Arcus 当前市场有活动订单：订单号 [A-Za-z0-9._:?\\-]{1,128}，方向 (?:buy|sell|\\?)，数量 [0-9.eE+\\-]{1,40}，只减仓 (?:是|否)',
                 detail):
             return detail
@@ -189,6 +210,9 @@ def safe_reason(exc):
     if message in SAFE_MARKET_REASONS:
         return message
     if message in SAFE_EXECUTION_REASONS:
+        return message
+    if message in ('可用保证金不足以覆盖本次开仓需求', 'Arcus 可用保证金不足以覆盖本次开仓需求',
+                   '账户保证金预算依据无效，首腿未提交', '账户快照读取失败，正在等待重查'):
         return message
     if re.fullmatch(r'未到通道[上下]边界: -?[0-9]{1,9}\.[0-9]{2} / -?[0-9]{1,9}\.[0-9]{2} bps',message) or re.fullmatch(
             r'通道有效样本不足或覆盖不足14\.5分钟: [0-9]{1,8}/[0-9]{1,8}',message) or re.fullmatch(
@@ -209,7 +233,7 @@ def safe_reason(exc):
         # Keep only the HTTP status; never expose response bodies, headers or
         # signed request details in the durable execution history.
         return f'接口请求失败: HTTP {status}'
-    if re.fullmatch(r'(?:V|L|Lighter|Lighter RH|Arcus) 最小下单条件不满足: 数量 [0-9.eE+-]{1,40} < [0-9.eE+-]{1,40} 或名义金额 [0-9.eE+-]{1,40} < [0-9.eE+-]{1,40}', message):
+    if re.fullmatch(r'(?:V|L|Lighter|Lighter 主网|Lighter RH|Arcus) 最小下单条件不满足: 数量 [0-9.eE+-]{1,40} < [0-9.eE+-]{1,40} 或名义金额 [0-9.eE+-]{1,40} < [0-9.eE+-]{1,40}', message):
         return message
     # Leverage failures include only the adapter name and a sanitized SDK
     # response code/message selected by execution.py; retain that context.

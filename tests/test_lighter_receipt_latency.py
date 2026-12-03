@@ -2,12 +2,13 @@
 import asyncio
 import json
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from src.common.rate_limit import RateLimitError, RateLimitGate
-from src.lighter.execution import OfficialSDKTransport, SDKLoop, terminal_receipt
+from src.lighter.execution import OfficialSDKTransport, SDKLoop, LighterExecutionAdapter, terminal_receipt
 from src.lighter.order_stream import LighterOrderStream, stream_url
 from test_execution import market, order
 from src.execution.orders import lighter_plan
@@ -63,6 +64,36 @@ class LighterReceiptTests(unittest.IsolatedAsyncioTestCase):
         assert_observed_order(self, row, 'websocket', 'grace_push')
         self.assertFalse(row['_receipt_diagnostics']['receipt_rest_started'])
         await update_task
+        self.transport._find_order_rest.assert_not_awaited()
+
+    async def test_slow_http_does_not_add_a_second_push_grace_period(self):
+        self.stream._intents[(1, 123)]['at'] = time.monotonic() - .2
+        row = await asyncio.wait_for(self.transport.find_order(1, 123), .05)
+        assert_observed_order(self, row, 'rest', 'race_rest')
+        self.assertEqual(row['_receipt_diagnostics']['receipt_ws_grace_ms'], 0)
+        self.transport._find_order_rest.assert_awaited_once()
+
+    async def test_poll_interval_push_releases_without_rest(self):
+        waiting = asyncio.create_task(self.transport.wait_order_push(1, 123, .25))
+        await asyncio.sleep(0)
+        self.push([order()])
+        row = await asyncio.wait_for(waiting, .1)
+        assert_observed_order(self, row, 'websocket', 'retry_push')
+        self.assertFalse(row['_receipt_diagnostics']['receipt_rest_started'])
+        self.transport._find_order_rest.assert_not_awaited()
+
+    async def test_disconnected_poll_preserves_cadence_without_rest(self):
+        self.stream._reset()
+        task = asyncio.create_task(self.transport.wait_order_push(1, 123, .05))
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), .01)
+        self.assertIsNone(await asyncio.wait_for(task, .1))
+        self.transport._find_order_rest.assert_not_awaited()
+
+    async def test_retry_push_still_rejects_wrong_account_and_open_orders(self):
+        task = asyncio.create_task(self.transport.wait_order_push(1, 123, .03))
+        self.push([dict(order(), owner_account_index=8), order(status='open', size='0')])
+        self.assertIsNone(await task)
         self.transport._find_order_rest.assert_not_awaited()
 
     async def test_valid_terminal_releases_submit_before_http_without_canceling_send(self):
@@ -395,6 +426,61 @@ class LighterReceiptTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SDKLoopPushTests(unittest.TestCase):
+    def test_adapter_deadline_does_not_start_another_rest_query_after_push_timeout(self):
+        plan = lighter_plan(market(), 'BTC', 'buy', 1, 100, 10)
+        def factory():
+            sdk = Mock(); sdk.close = AsyncMock()
+            transport = OfficialSDKTransport(sdk, 7, 5)
+            stream = LighterOrderStream('unused', 7, Mock(),
+                lambda row, plan, account, index: terminal_receipt(row, plan, account, index, []) is not None)
+            stream.arm(plan, 123)
+            stream.handle(dict(type='subscribed/account_all_orders', channel='account_all_orders:7', orders={}))
+            transport.order_stream = stream
+            transport.find_order = AsyncMock(return_value=None)
+            return transport
+        loop = SDKLoop(factory)
+        try:
+            adapter = LighterExecutionAdapter(Mock(), loop, Mock(), 7, poll_seconds=.03)
+            result = adapter._reconcile(plan, 123)
+            self.assertFalse(result['confirmed'])
+            loop.transport.find_order.assert_awaited_once()
+            loop.transport.sdk.create_order.assert_not_called()
+        finally:
+            loop.close()
+
+    def test_adapter_consumes_push_during_poll_interval_without_another_history_query(self):
+        for first in (None, order(status='open', size='0')):
+            with self.subTest(first=first):
+                plan = lighter_plan(market(), 'BTC', 'buy', 1, 100, 10)
+                def factory():
+                    sdk = Mock(); sdk.close = AsyncMock()
+                    transport = OfficialSDKTransport(sdk, 7, 5)
+                    stream = LighterOrderStream('unused', 7, Mock(),
+                        lambda row, plan, account, index: terminal_receipt(row, plan, account, index, []) is not None)
+                    stream.arm(plan, 123)
+                    stream.handle(dict(type='subscribed/account_all_orders', channel='account_all_orders:7', orders={}))
+                    async def initial_lookup(*args):
+                        asyncio.get_running_loop().call_later(.01, stream.handle, dict(
+                            type='update/account_all_orders', channel='account_all_orders:7', orders={'1': [order()]}))
+                        return first
+                    transport.find_order = AsyncMock(side_effect=initial_lookup)
+                    transport.order_stream = stream
+                    return transport
+                loop = SDKLoop(factory)
+                try:
+                    adapter = LighterExecutionAdapter(Mock(), loop, Mock(), 7, poll_seconds=.5)
+                    adapter.verified_fee_bps = 0
+                    with patch('src.lighter.execution.time.sleep', side_effect=AssertionError('fixed poll sleep')):
+                        result = adapter._reconcile(plan, 123)
+                    self.assertTrue(result['confirmed'])
+                    self.assertEqual(result['filled_size'], 1)
+                    self.assertEqual(result['receipt_path'], 'retry_push')
+                    loop.transport.find_order.assert_awaited_once()
+                    loop.transport.sdk.create_order.assert_not_called()
+                    self.assertEqual(result['fees_usdc'], 0)
+                finally:
+                    loop.close()
+
     def test_loop_rest_gate_does_not_intercept_ready_push(self):
         with tempfile.TemporaryDirectory() as tmp:
             def factory():

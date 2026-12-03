@@ -4,6 +4,7 @@ from dotenv import dotenv_values
 
 from src.common.config_loader import ConfigLoader
 from src.execution.live_scope import ScopePreparationError
+from src.execution.account_snapshot import entry_snapshot_ready
 
 
 def build_scope_adapter(root, venue, journal):
@@ -81,9 +82,7 @@ class ScopePreparer:
                     resources.extend(handles)
                     # One background account snapshot validates the added
                     # account. Subsequent entry prechecks reuse this cache.
-                    trader.start_account_snapshots()
-                    trader._account_snapshot_cache.background_ready = lambda: not any(
-                        p.status != 'closed' for p in self.strategy.positions)
+                    trader.start_account_snapshots(background_ready=lambda: entry_snapshot_ready(self.strategy))
                     snapshot = trader._account_snapshot_cache.refresh()
                     assert_new_account_flat(trader, snapshot[0])
                 if callable(getattr(type(trader), 'expand_reference_feed', None)):

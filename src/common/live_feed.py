@@ -10,6 +10,8 @@ import websocket
 from src.common.market_data import number, utc_now, age_seconds, cached_quote_age, cached_quote_time, MarketDataError, normalize_quote_time
 from src.common.quote_clock import quote_clock
 from src.common.discovery import ArcusSubscriptionError, arcus_subscription_batches, check_arcus_subscription_error
+from src.common.rate_limit import RateLimitGate
+from src.common.request_stats import event as request_event
 
 
 class SocketFeed:
@@ -25,12 +27,14 @@ class SocketFeed:
         self.last_message_at = None
         self.last_connected_at = None
         self.last_disconnect_at = None
+        self.last_control_at = None
         self.last_disconnect_reason = None
         self.message_count = 0
         self.timeout_count = 0
         self.reconnects = 0
         self.blocked = False
         self._quote_watchers = {}
+        self._diagnostic_path = RateLimitGate(url).path
 
     def watch_quotes(self, symbol, event):
         with self.lock:
@@ -75,6 +79,12 @@ class SocketFeed:
     def quote_timestamp(self, symbol):
         return None
 
+    def funding_snapshot(self, symbol):
+        """Small forecast copy; never sort/copy a depth book for scheduling."""
+        with self.lock:
+            value = getattr(self, 'funding', {}).get(symbol)
+            return dict(value) if self.connected and isinstance(value, dict) else None
+
     def quote_age(self, symbol):
         return age_seconds(self.quote_timestamp(symbol))
 
@@ -83,6 +93,7 @@ class SocketFeed:
             return {'connected': self.connected, 'error': self.error, 'blocked': self.blocked,
                     'last_message_at': self.last_message_at, 'last_connected_at': self.last_connected_at,
                     'last_disconnect_at': self.last_disconnect_at,
+                    'last_control_at': self.last_control_at,
                     'last_disconnect_reason': self.last_disconnect_reason,
                     'messages': self.message_count, 'timeouts': self.timeout_count,
                     'reconnects': self.reconnects, 'quote_clock': quote_clock.status()}
@@ -91,6 +102,7 @@ class SocketFeed:
         delay = 1
         while not self.stop_event.is_set():
             try:
+                request_event(getattr(self, '_diagnostic_path', None), 'public_ws_connect_attempt')
                 options = {}
                 if self.proxy_url:
                     proxy = urlsplit(self.proxy_url)
@@ -101,8 +113,10 @@ class SocketFeed:
                 with self.lock:
                     self.connected, self.error = True, None
                     self.last_connected_at = utc_now()
+                    self.last_control_at = None
                     self.reset()
                 self.subscribe(ws)
+                request_event(getattr(self, '_diagnostic_path', None), 'public_ws_connect')
                 last_ping = time.monotonic()
                 while not self.stop_event.is_set():
                     # Busy books may never hit recv's idle timeout. Keep the
@@ -111,13 +125,27 @@ class SocketFeed:
                         ws.ping()
                         last_ping = time.monotonic()
                     try:
-                        raw = ws.recv()
+                        if getattr(self, 'receive_control_frames', False):
+                            opcode, raw = ws.recv_data(control_frame=True)
+                            if opcode in (websocket.ABNF.OPCODE_PING, websocket.ABNF.OPCODE_PONG):
+                                # websocket-client automatically answers Ping.
+                                # Transport liveness never renews account/quote
+                                # timestamps or authoritative account revision.
+                                with self.lock:
+                                    self.last_control_at = utc_now()
+                                continue
+                        else:
+                            raw = ws.recv()
                     except websocket.WebSocketTimeoutException:
                         with self.lock:
                             self.timeout_count += 1
                         # A socket that accepts ping sends can still be dead.
                         # Reconnect after a bounded absence of all data frames.
                         silence = age_seconds(self.last_message_at or self.last_connected_at)
+                        if getattr(self, 'receive_control_frames', False) and self.last_control_at:
+                            control_age = age_seconds(self.last_control_at)
+                            if control_age is not None:
+                                silence = min(silence, control_age) if silence is not None else control_age
                         connected_age = age_seconds(self.last_connected_at)
                         if silence is not None and silence > 45 and connected_age is not None and connected_age > 45:
                             raise TimeoutError('no websocket data for 45 seconds')
@@ -151,6 +179,7 @@ class SocketFeed:
                     else:
                         self.error = 'WebSocket 断开: ' + type(exc).__name__
             finally:
+                request_event(getattr(self, '_diagnostic_path', None), 'public_ws_disconnect')
                 if self.socket:
                     self.socket.close()
                 self.socket = None
@@ -331,6 +360,10 @@ class ArcusFeedGroup:
     def snapshot(self, symbol):
         feed = self.by_symbol.get(symbol)
         return feed.snapshot(symbol) if feed else None
+
+    def funding_snapshot(self, symbol):
+        feed = self.by_symbol.get(symbol)
+        return feed.funding_snapshot(symbol) if feed else None
 
     def discovery_issue(self, symbol):
         feed = self.by_symbol.get(symbol)

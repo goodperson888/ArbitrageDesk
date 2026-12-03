@@ -6,6 +6,8 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from contextlib import contextmanager
 from pathlib import Path
 from src.execution.journal import execution_lease
+from src.execution.quote_changes import QuoteChanges
+from src.execution.entry_wait import order_wait_ready
 
 
 class _ReferenceProbe:
@@ -38,6 +40,12 @@ class ExecutionWorker:
         self.stop_event = threading.Event()
         self.quote_event = threading.Event()
         self._quote_watches = set()
+        self._entry_quote_watches = {}
+        self._entry_quote_changes = QuoteChanges(self.quote_event)
+        self._reference_candidates = {}
+        self._reference_missing = set()
+        self._reference_scan_at = 0.
+        self._reference_scan_key = None
         self._discovery_pool = None
         self._discovery_pending = {}
         self._discovery_offset = 0
@@ -56,11 +64,34 @@ class ExecutionWorker:
         self._continuous_limit_updates = False
         self.scope_controller = None
         self.manual_close_controller = None
+        self._entry_batch_notional = None
+        self._close_coordinator = None
+        self._entry_account_caches = []
+        self._entry_accounts_were_ready = None
+
+    def _entry_accounts_ready(self):
+        from .account_snapshot import entry_snapshot_ready
+        monitor = getattr(self.strategy, 'position_monitor', None)
+        return (self.live and not self.close_only and not self.stop_event.is_set()
+                and not self.kill_path.exists() and not self._target_reached()
+                and getattr(monitor, 'entry_blocked', False) is not True
+                and entry_snapshot_ready(self.strategy, positions=self._positions(),
+                                         single_position_cycle=self.single_position_cycle))
+
+    def _sync_entry_snapshot_maintenance(self):
+        if not self._entry_account_caches:
+            return
+        ready = self._entry_accounts_ready()
+        if ready != self._entry_accounts_were_ready:
+            self._entry_accounts_were_ready = ready
+            for cache in self._entry_account_caches:
+                cache.wake.set()
 
     @contextmanager
     def _continuous_limits(self):
         self._continuous_limit_updates = True
         try:
+            self._sync_entry_quote_watches()
             yield
         finally:
             self._continuous_limit_updates = False
@@ -78,8 +109,10 @@ class ExecutionWorker:
     def _discovery_session(self):
         account_adapters = []
         previous_watch = getattr(self.strategy, 'entry_wait_callback', None)
+        previous_close_watch = getattr(self.strategy, 'close_wait_callback', None)
         try:
             self.strategy.entry_wait_callback = self._monitor_during_entry_wait
+            self.strategy.close_wait_callback = self._monitor_during_close_wait
             if self.live and not self.close_only:
                 traders = []
                 configured_pairs = getattr(self.strategy, '_route_trader_pairs', None)
@@ -98,22 +131,34 @@ class ExecutionWorker:
                 for trader in traders:
                     if callable(getattr(type(trader), 'start_account_snapshots', None)):
                         account_adapters.append(trader)
-                        trader.start_account_snapshots()
+                        trader.start_account_snapshots(background_ready=self._entry_accounts_ready)
                         cache = getattr(trader, '_account_snapshot_cache', None)
                         if cache is not None:
-                            cache.background_ready = lambda: not any(
-                                p.status != 'closed' for p in self._positions())
+                            self._entry_account_caches.append(cache)
+                self._sync_entry_snapshot_maintenance()
             yield
         finally:
+            if self._close_coordinator is not None and self._close_coordinator.busy:
+                # Finish signed exits even when an entry/stop unwinds this
+                # scope. Read-only or queued exits may still be discarded.
+                from src.execution.close_scheduler import close_groups
+                close_groups(self.strategy, (), coordinator=self._close_coordinator,
+                             stopping=lambda: True)
             self.strategy.entry_wait_callback = previous_watch
+            self.strategy.close_wait_callback = previous_close_watch
             for feed, symbol in self._quote_watches:
                 feed.unwatch_quotes(symbol, self.quote_event)
             self._quote_watches.clear()
+            for (feed, symbol), watcher in self._entry_quote_watches.items():
+                feed.unwatch_quotes(symbol, watcher)
+            self._entry_quote_watches.clear()
             for trader in account_adapters:
                 try:
                     trader.stop_account_snapshots()
                 except Exception:
                     pass  # Continue closing peer readers and discovery pools.
+            self._entry_account_caches.clear()
+            self._entry_accounts_were_ready = None
             if self._preparation_pool is not None:
                 self._preparation_pool.shutdown(wait=False, cancel_futures=True)
                 self._preparation_pool = None
@@ -273,8 +318,9 @@ class ExecutionWorker:
         quiet feeds use a quarter-second fallback. Monitor singleflight,
         account/funding caches and REST pacing still govern actual requests.
         """
+        self._sync_entry_quote_watches()
         active = any(p.status != 'closed' for p in self._positions())
-        target = min(self.interval, .25) if active else self.interval
+        target = min(self.interval, .25) if active or self._entry_quote_watches else self.interval
         started = getattr(self, '_cycle_started', None)
         elapsed = max(0, time.monotonic()-started) if started is not None else 0
         desired = set()
@@ -296,7 +342,7 @@ class ExecutionWorker:
         for feed, symbol in desired - self._quote_watches:
             feed.watch_quotes(symbol, self.quote_event)
         self._quote_watches = desired
-        if not desired:
+        if not desired and not self._entry_quote_watches:
             self.stop_event.wait(max(.05, target-elapsed))
             return
         # Coalesce bursts and cap coordinator work at 20 passes/sec. Quiet or
@@ -306,30 +352,150 @@ class ExecutionWorker:
             self.quote_event.wait(max(0, target-elapsed-.05))
         self.quote_event.clear()
 
-    def _monitor_during_entry_wait(self, entering_symbol):
-        """Coordinator-only reads; never interleave another signed action.
+    def _sync_entry_quote_watches(self):
+        """Share native sockets; add listeners, never one socket per candidate."""
+        desired = set()
+        if self.live and not self.close_only:
+            pairs = getattr(self.strategy, '_route_trader_pairs', None)
+            if not pairs and isinstance(pairs, (list, tuple)):
+                pairs = [(self.strategy.variational_trader, self.strategy.lighter_trader)]
+            if isinstance(pairs, (list, tuple)):
+                for pair in pairs:
+                    for trader in pair:
+                        original = getattr(trader, '_reference_feed', None)
+                        for symbol in self.symbols:
+                            feed = original.by_symbol.get(symbol) if hasattr(original, 'by_symbol') else original
+                            if callable(getattr(type(feed), 'watch_quotes', None)):
+                                desired.add((feed, symbol))
+        for key in set(self._entry_quote_watches) - desired:
+            key[0].unwatch_quotes(key[1], self._entry_quote_watches.pop(key))
+        for feed, symbol in desired - set(self._entry_quote_watches):
+            watcher = self._entry_quote_changes.watcher(symbol)
+            self._entry_quote_watches[feed, symbol] = watcher
+            feed.watch_quotes(symbol, watcher)
+            self._entry_quote_changes.mark(symbol)
 
-        One entry is still being confirmed. Finish its hedge first; keep all
-        other groups' quotes, profit checks and heartbeat current meanwhile.
-        The normal cycle freshly revalidates any exit before sending it.
-        """
+    def _cached_entry_candidates(self, scan):
+        if not self._entry_quote_watches:
+            return scan(self.symbols)
+        now = time.monotonic()
+        key = (self.symbols, self.strategy.entry_preparation_key(),
+               getattr(self.strategy, '_entry_route_indices', None))
+        changed = self._entry_quote_changes.take()
+        full = (key != self._reference_scan_key or now - self._reference_scan_at >= 1)
+        symbols = self.symbols if full else tuple(s for s in self.symbols if s in changed)
+        if symbols:
+            if full:
+                self._reference_candidates.clear()
+                self._reference_missing.clear()
+            candidates, missing = scan(symbols)
+            for symbol in symbols:
+                self._reference_candidates[symbol] = [op for op in candidates if op.symbol == symbol]
+            self._reference_missing.difference_update(symbols)
+            self._reference_missing.update(missing)
+            if full:
+                self._reference_scan_at, self._reference_scan_key = now, key
+            status = getattr(self.strategy, '_last_cached_scan', None)
+            if isinstance(status, dict):
+                status.update(scope=len(self.symbols), changed_symbols=len(symbols),
+                              incremental=not full, diagnostics_scope='full' if full else 'changed_symbols',
+                              candidates=sum(len(v) for v in self._reference_candidates.values()),
+                              missing_symbols=len(self._reference_missing),
+                              cached_symbols=len(self.symbols)-len(self._reference_missing))
+        return ([op for symbol in self.symbols for op in self._reference_candidates.get(symbol, ())],
+                tuple(s for s in self.symbols if s in self._reference_missing))
+
+    def _monitor_during_entry_wait(self, entering_symbol):
+        self._monitor_during_order_wait(entering_symbol, 'entry')
+
+    def _monitor_during_close_wait(self, closing_symbol):
+        self._monitor_during_order_wait(closing_symbol, 'close')
+
+    def _monitor_during_order_wait(self, entering_symbol, phase):
+        """Advance verified exits without blocking an entry's pending hedge."""
         monitor = getattr(self.strategy, 'position_monitor', None)
         if monitor is None:
             return
         try:
+            if order_wait_ready():
+                return
             monitor.poll(self._positions(), wait_for_reads=False)
+            if order_wait_ready():
+                return
+            candidates = []
             for position in self._positions():
+                if order_wait_ready():
+                    return
                 if position.status == 'open' and position.symbol != entering_symbol:
-                    self.strategy.close_reason(position)
-            monitor.publish_tick()
+                    try:
+                        reason = self.strategy.close_reason(position)
+                        if reason and self._account_ready_for(position, False):
+                            candidates.append((position, reason))
+                    except Exception:
+                        continue  # One unavailable group cannot starve a peer.
+            if order_wait_ready():
+                return
+            coordinator = self._exit_coordinator()
+            if coordinator is not None:
+                coordinator.poll(candidates, ready=lambda p: self._account_ready_for(p, False),
+                                 on_start=getattr(monitor, 'closing', None), stopping=self.stop_event.is_set)
+            if not order_wait_ready():
+                monitor.publish_tick()
         except Exception as exc:
             # Losing optional telemetry cannot abandon a submitted order or
             # replace its receipt with an exception from a monitoring read.
             now = time.monotonic()
-            if now - getattr(self, '_entry_watch_error_at', -10) >= 5:
-                self._entry_watch_error_at = now
-                self.strategy.history.append_diagnostic('entry_wait_monitor_failed',
+            if now - getattr(self, '_order_watch_error_at', -10) >= 5:
+                self._order_watch_error_at = now
+                self.strategy.history.append_diagnostic(phase+'_wait_monitor_failed',
                     symbol=entering_symbol, reason=type(exc).__name__)
+
+    def _exit_coordinator(self):
+        if (getattr(self.strategy, 'parallel_discovery', False) is not True or
+                not callable(getattr(type(self.strategy), '_close_position_steps_scoped', None))):
+            return None
+        if self._close_coordinator is None:
+            from src.execution.close_scheduler import CloseCoordinator
+            self._close_coordinator = CloseCoordinator(self.strategy)
+        return self._close_coordinator
+
+    def _exit_in_progress(self):
+        return self._close_coordinator is not None and self._close_coordinator.busy
+
+    def _account_ready_for(self, position, account_ready):
+        if account_ready:
+            return True
+        verifier = getattr(type(self.strategy), 'position_account_ready', None)
+        return bool(verifier(self.strategy, position)) if callable(verifier) else False
+
+    def _close_candidates(self, positions, account_ready):
+        candidates = []
+        for position in positions:
+            if self.stop_event.is_set() or self.strategy.halted_reason:
+                break
+            if position.status != 'open':
+                continue
+            reason = self.strategy.close_reason(position)
+            if reason and self._account_ready_for(position, account_ready):
+                candidates.append((position, reason))
+        monitor = getattr(self.strategy, 'position_monitor', None)
+        def started(position):
+            if monitor is not None:
+                monitor.closing(position)
+        batch = getattr(type(self.strategy), 'close_positions', None)
+        if callable(batch):
+            coordinator = self._exit_coordinator()
+            return bool(self.strategy.close_positions(candidates,
+                ready=lambda p: self._account_ready_for(p, account_ready),
+                on_start=started, observe=lambda: self._monitor_during_close_wait(None),
+                stopping=self.stop_event.is_set,
+                **({'coordinator': coordinator} if coordinator is not None else {})))
+        for position, reason in candidates:
+            if self.stop_event.is_set() or self.strategy.halted_reason:
+                break
+            started(position)
+            self.strategy.close_position(position, reason=reason)
+        return bool(candidates)
 
     def _candidate_opportunities(self):
         """Choose the strongest current discovery edge across the scan scope.
@@ -345,7 +511,7 @@ class ExecutionWorker:
         if getattr(self.strategy, 'parallel_discovery', False) is True:
             cached_scan = getattr(self.strategy, 'cached_discovery_opportunities', None)
             if callable(cached_scan):
-                candidates, missing = cached_scan(self.symbols)
+                candidates, missing = self._cached_entry_candidates(cached_scan)
                 if missing == self.symbols and not candidates:
                     candidates = self._discover_parallel(paced=True)
                 else:
@@ -446,6 +612,8 @@ class ExecutionWorker:
 
     def _entry_notional(self):
         """Return the confirmed notional of the newest open position."""
+        if self._entry_batch_notional is not None:
+            return self._entry_batch_notional
         open_positions = [p for p in self.strategy.positions if p.status != 'closed']
         if not open_positions:
             return 0.0
@@ -468,6 +636,7 @@ class ExecutionWorker:
         any order submission.  An ambiguous or partial submission always stops
         the worker to prevent duplicate exposure.
         """
+        self._entry_batch_notional = None
         if self.target_notional:
             remaining = self.target_notional - self.target_filled_notional
             if remaining <= 1e-9:
@@ -510,6 +679,7 @@ class ExecutionWorker:
 
     def _reload_entry_configuration(self):
         """Only the coordinator applies saves, never an in-flight order thread."""
+        self._sync_entry_snapshot_maintenance()
         reload_config = getattr(self.strategy, 'reload_runtime_config', None)
         if not callable(reload_config):
             return
@@ -530,15 +700,22 @@ class ExecutionWorker:
         self._preparation_ready.clear()
         self._preparation_retry_at.clear()
 
-    def _collect_prepared(self, candidates, attempted):
+        self._sync_entry_snapshot_maintenance()
+
+    @staticmethod
+    def _preparation_id(opportunity):
+        route = getattr(opportunity, 'route_index', None)
+        return opportunity.symbol if route is None else (opportunity.symbol, route)
+
+    def _collect_prepared(self, candidates, attempted, wait_budget=None):
         """Bounded read-only preparation; pending requests survive scan ticks."""
         if not self.candidate_fallback:
             candidates = candidates[:1]
         if self._preparation_pool is None:
             self._preparation_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix='entry-prepare')
-        deadline = time.monotonic() + self.preparation_budget
+        deadline = time.monotonic() + (self.preparation_budget if wait_budget is None else wait_budget)
         key = self.strategy.entry_preparation_key()
-        allowed = {op.symbol for op in candidates}
+        allowed = {self._preparation_id(op): op for op in candidates}
         for symbol, (due, retry_key) in list(self._preparation_retry_at.items()):
             if symbol not in allowed or retry_key != key or time.monotonic() >= due:
                 del self._preparation_retry_at[symbol]
@@ -546,7 +723,7 @@ class ExecutionWorker:
                 # A recovered native stream need not wait for an old REST
                 # admission delay. This hook reads local snapshots only.
                 readiness = getattr(self.strategy, 'entry_preparation_admission', None)
-                op = next((op for op in candidates if op.symbol == symbol), None)
+                op = allowed[symbol]
                 admission = readiness(op) if callable(readiness) and op is not None else None
                 if isinstance(admission, dict) and not admission.get('rest_hosts') and not admission.get('wait_seconds'):
                     del self._preparation_retry_at[symbol]
@@ -578,8 +755,9 @@ class ExecutionWorker:
             for op in candidates:
                 if len(self._preparation_pending) >= limit:
                     break
-                if (op.symbol in attempted or op.symbol in submitted or op.symbol in self._preparation_ready
-                        or op.symbol in self._preparation_pending or op.symbol in self._preparation_retry_at):
+                candidate_id = self._preparation_id(op)
+                if (candidate_id in attempted or candidate_id in submitted or candidate_id in self._preparation_ready
+                        or candidate_id in self._preparation_pending or candidate_id in self._preparation_retry_at):
                     continue
                 readiness = getattr(self.strategy, 'entry_preparation_admission', None)
                 admission = readiness(op) if callable(readiness) else None
@@ -589,12 +767,16 @@ class ExecutionWorker:
                     continue
                 delay = admission.get('wait_seconds', 0) if isinstance(admission, dict) else 0
                 if delay > 0:
-                    self._preparation_retry_at[op.symbol] = (time.monotonic() + delay, key)
+                    self._preparation_retry_at[candidate_id] = (time.monotonic() + delay, key)
                     continue
-                submitted.add(op.symbol)
-                self._preparation_hosts[op.symbol] = hosts
-                self._preparation_pending[op.symbol] = (
+                submitted.add(candidate_id)
+                self._preparation_hosts[candidate_id] = hosts
+                self._preparation_pending[candidate_id] = (
                     self._preparation_pool.submit(self.strategy.prepare_entry_candidate, op), time.monotonic())
+            # Fill newly available read slots, then rank completed plans
+            # without waiting for slower peers to use the remaining budget.
+            if self._preparation_ready:
+                break
             remaining = deadline-time.monotonic()
             if remaining <= 0 or not self._preparation_pending:
                 break
@@ -610,10 +792,36 @@ class ExecutionWorker:
             return (round(profit, 4), quality(item['opportunity']) if callable(quality) else .5,
                     profit, item['plan'][0]['net_edge_bps'], item.get('recency_rank', 0), item['prepared_at'])
         best = max(self._preparation_ready.values(), key=prepared_rank)
-        del self._preparation_ready[best['opportunity'].symbol]
+        del self._preparation_ready[self._preparation_id(best['opportunity'])]
         return best
 
     def _attempt_prepared_candidates(self, candidates):
+        batch = getattr(type(self.strategy), 'execute_entry_groups', None)
+        if (callable(batch) and self._continuous_limit_updates and not self.single_position_cycle
+                and not self.strategy.grid_enabled and self.strategy.max_positions > 1):
+            first = self._collect_prepared(candidates, set())
+            if first is None or self._saved_limits_block_entry():
+                return False, None, 0, len(candidates)
+            attempted = {self._preparation_id(first['opportunity'])}
+            entering_symbols = {first['opportunity'].symbol}
+            def more():
+                item = self._collect_prepared([op for op in candidates if op.symbol not in entering_symbols],
+                                              attempted, wait_budget=0)
+                if item is not None:
+                    attempted.add(self._preparation_id(item['opportunity']))
+                    entering_symbols.add(item['opportunity'].symbol)
+                return item
+            results = self.strategy.execute_entry_groups([first], more_prepared=more,
+                observe=lambda: self._monitor_during_entry_wait(None),
+                stopping=lambda: self.stop_event.is_set() or self.kill_path.exists() or self._exit_in_progress(),
+                before_start=lambda: (self._reload_entry_configuration() or True),
+                target_remaining=(max(0., self.target_notional-self.target_filled_notional)
+                                  if self.target_notional else None))
+            successful = [row for row in results if row[1]]
+            self._entry_batch_notional = sum(self.strategy._position_paired_notional(row[3]) for row in successful)
+            chosen = next(iter(reversed(successful)), None) or next(
+                (row for row in results if row[2]), None)
+            return bool(successful), chosen[0] if chosen else None, len(results), len(candidates)
         attempted, tries, total = set(), 0, len(candidates)
         # Only account checks/submission are serial. A rejection always
         # refreshes discovery/ranking instead of walking an old candidate list.
@@ -624,7 +832,7 @@ class ExecutionWorker:
             opportunity = prepared['opportunity']
             if self._saved_limits_block_entry():
                 break
-            attempted.add(opportunity.symbol)
+            attempted.add(self._preparation_id(opportunity))
             tries += 1
             result = self.strategy.execute_prepared_candidate(prepared)
             if result or getattr(self.strategy, 'last_execution_submitted', False) is True:
@@ -634,7 +842,7 @@ class ExecutionWorker:
             budget = self.discovery_budget
             try:
                 self.discovery_budget = min(budget, .1)
-                candidates = [op for op in self._candidate_opportunities() if op.symbol not in attempted]
+                candidates = [op for op in self._candidate_opportunities() if self._preparation_id(op) not in attempted]
             finally:
                 self.discovery_budget = budget
             total = max(total, len(candidates))
@@ -692,21 +900,17 @@ class ExecutionWorker:
                 if state == 'unavailable':
                     account_ready = False
             if self.manual_close_controller is not None:
-                self.manual_close_controller.poll(account_ready=account_ready)
+                self.manual_close_controller.poll(
+                    account_ready=lambda p: self._account_ready_for(p, account_ready))
             active = [position for position in self.strategy.positions
                       if position.status != 'closed']
             if not active:
                 return True
-            for position in list(active):
-                if position.status != 'open':
-                    return False
-                reason = self.strategy.close_reason(position)
-                if reason and account_ready:
-                    if monitor is not None:
-                        monitor.closing(position)
-                    self.strategy.close_position(position, reason=reason)
-                    if position.status == 'reconcile_required':
-                        return False
+            if any(position.status != 'open' for position in active):
+                return False
+            self._close_candidates(active, account_ready)
+            if self.strategy.halted_reason:
+                return False
             if monitor is not None:
                 monitor.publish_tick()
             if not any(position.status != 'closed' for position in self.strategy.positions):
@@ -877,17 +1081,9 @@ class ExecutionWorker:
                         account_ready = False
                 manual_activity = False
                 if self.manual_close_controller is not None:
-                    manual_activity = self.manual_close_controller.poll(account_ready=account_ready)
-                closed_any = manual_activity
-                for position in self._positions():
-                    if self.stop_event.is_set() or self.strategy.halted_reason:
-                        break
-                    reason = self.strategy.close_reason(position) if position.status == 'open' else None
-                    if reason and account_ready:
-                        if monitor is not None:
-                            monitor.closing(position)
-                        self.strategy.close_position(position, reason=reason)
-                        closed_any = True
+                    manual_activity = self.manual_close_controller.poll(
+                        account_ready=lambda p: self._account_ready_for(p, account_ready))
+                closed_any = self._close_candidates(self._positions(), account_ready) or manual_activity
                 # Apply saved entry limits even while draining or waiting on
                 # accounts. This never clears a stop or changes open hedges.
                 self._reload_entry_configuration()

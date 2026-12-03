@@ -35,7 +35,7 @@ from src.variational.public_client import VariationalPublicClient
 from src.lighter.api_trader import LighterApiTrader
 from src.execution.platform_clients import deployment_for
 from src.strategy.arbitrage_strategy import ArbitrageStrategy
-from src.web import local_credentials
+from src.web import local_credentials, config_transfer
 from src.execution.journal import execution_lease
 from src.web.readiness import readiness_report
 from src.web.market_demand import MarketDemand
@@ -90,6 +90,8 @@ credentials_verified = False
 lighter_verification = {}
 credentials_last_result = ''
 credentials_lock = threading.Lock()
+config_transfer_lock = threading.Lock()
+migration_restart_required = False
 platform_verification = {'lighter_rh': {}, 'standx': {}, 'arcus': {}}
 platform_verification_path = ROOT / 'data/platform-verification.json'
 verification_refresh_thread = None
@@ -118,7 +120,7 @@ def _history_execution_active():
 history_sync = HistorySync(lambda venues, symbols, limit: execution_console.platform_history(venues, symbols, limit),
                            _history_execution_active,
                            pending_fetch=lambda row: execution_console.pending_accounting(row),
-                           read_ready=lambda: accounting_read_allowed(ROOT))
+                           read_ready=lambda: not migration_restart_required and accounting_read_allowed(ROOT))
 
 
 def init_system(config_path=None):
@@ -256,6 +258,15 @@ def local_write_guard():
         if (urlsplit('http://' + request.host).hostname not in ('localhost', '127.0.0.1', '::1')
                 or request.remote_addr not in ('127.0.0.1', '::1')):
             return jsonify(success=False, error='仅允许本机地址访问'), 403
+    if (migration_restart_required and request.method == 'POST' and request.path.startswith('/api/')
+            and request.path != '/api/config-transfer/export'):
+        return jsonify(success=False, error='配置已导入，请先重启项目，再核验账户；实盘保持关闭'), 409
+    if request.path.startswith('/api/config-transfer/'):
+        request.max_content_length = config_transfer.MAX_REQUEST_BYTES
+        if request.content_length and request.content_length > config_transfer.MAX_REQUEST_BYTES:
+            return jsonify(success=False, error='备份请求过大'), 413
+        if not secrets.compare_digest(request.headers.get('X-Local-Token', ''), credentials_token):
+            return jsonify(success=False, error='本机页面已失效，请刷新后重试'), 403
     if request.path.startswith(('/api/local-credentials', '/api/platform-credentials', '/api/network')):
         if request.content_length and request.content_length > 2048:
             return jsonify(success=False, error='请求过大'), 413
@@ -302,7 +313,9 @@ def local_write_guard():
 @app.route('/')
 def index():
     ensure_initialized()
+    from src.common.release_info import release_info
     return render_template('index.html', symbols=symbols, local_token=credentials_token,
+                           release=release_info(),
                            notional_cap=config_loader.get('strategy.trading.position_size', 12),
                            max_total_position_notional=config_loader.get('strategy.trading.max_total_position_notional', 0))
 
@@ -1115,6 +1128,11 @@ def _history_pair_overview(path, venues, evidence=None):
 def execution_history():
     ensure_initialized()
     from src.web.execution_book import VENUES, pair_sources, merge_books, unmatched_fills
+    from src.web.history_period import apply_period, period_selection
+    try:
+        period = period_selection(request.args)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
     try:
         event_page = max(1, int(request.args.get('event_page', 1)))
     except (TypeError, ValueError):
@@ -1174,10 +1192,16 @@ def execution_history():
     annotate_controls(execution_console, overview.get('open_positions', []))
     from src.web.history_fee_estimates import apply_fee_estimates, verified_lighter_rate
     apply_fee_estimates(overview, verified_lighter_rate(execution_profile_path, credentials_path))
+    overview['other_fills'] = fills
+    apply_period(overview, period, history_errors=bool(errors))
+    # Order/position polling needs the latest event details for timing, but
+    # never paginates them. Counting millions of archived events on every
+    # two-second refresh can consume seconds of disk I/O by itself.
+    event_totals = request.args.get('event_totals', '1') != '0'
     return jsonify({'events': strategy.history.recent(event_page_size, (event_page - 1) * event_page_size),
-                    'events_total': strategy.history.count(), 'events_page': event_page,
+                    'events_total': strategy.history.count() if event_totals else None, 'events_page': event_page,
                     'events_page_size': event_page_size, 'events_scope': 'all',
-                    **overview, 'other_fills': fills, 'sources': sources, 'history_errors': errors,
+                    **overview, 'sources': sources, 'history_errors': errors,
                     'history_sync': sync_status,
                     'available_pairs': [v for _, v in persisted_sources],
                     'scope': 'pair' if requested else 'all', 'venues': requested, 'mode': 'monitor'})
@@ -1206,6 +1230,86 @@ def get_strategy_preview():
         return jsonify(error=str(exc),orders_submitted=False),400
     except (sqlite3.Error,OSError):
         return jsonify(error='本地历史暂不可读，请稍后重试',orders_submitted=False),503
+
+
+@app.post('/api/config-transfer/export')
+@app.post('/api/config-transfer/preview')
+@app.post('/api/config-transfer/import')
+def transfer_config():
+    global migration_restart_required, credentials_verified, lighter_verification, platform_verification
+    ensure_initialized()
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(success=False, error='备份请求格式无效'), 400
+    if not config_transfer_lock.acquire(blocking=False):
+        return jsonify(success=False, error='正在处理备份，请等待完成'), 409
+    try:
+        password = payload.get('password')
+        if request.path.endswith('/export'):
+            if not isinstance(password, str) or password != payload.get('password_confirm'):
+                raise config_transfer.TransferError('两次备份密码不一致')
+            if not credentials_lock.acquire(blocking=False):
+                return jsonify(success=False, error='正在保存或核验密钥，请稍后备份'), 409
+            try:
+                include_positions = payload.get('include_positions', False)
+                if type(include_positions) is not bool:
+                    raise config_transfer.TransferError('备份范围无效')
+                if include_positions:
+                    with execution_console.lock, execution_lease(ROOT / 'data/runtime.lock'), state_lock, strategy.lock:
+                        if trading_status['running'] or execution_console.status()['running']:
+                            return jsonify(success=False, error='请先停止实盘，再导出含持仓备份；仓位无需平掉'), 409
+                        bundle = config_transfer.collect(ROOT, payload.get('preferences', {}), include_positions=True)
+                else:
+                    with state_lock:
+                        bundle = config_transfer.collect(ROOT, payload.get('preferences', {}))
+            finally:
+                credentials_lock.release()
+            sealed = config_transfer.seal(bundle, password)
+            response = Response(sealed, mimetype='application/octet-stream')
+            filename = ('ArbitrageDesk-' + ('positions-' if include_positions else 'config-') +
+                        datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S') + '.arbbackup')
+            response.headers['Content-Disposition'] = 'attachment; filename="' + filename + '"'
+            response.headers['X-Content-Type-Options'] = 'nosniff'
+            diagnostics.record('CONFIG_BACKUP_EXPORTED')
+            return response
+        bundle, fingerprint = config_transfer.open_backup(payload.get('backup'), password)
+        if request.path.endswith('/preview'):
+            return jsonify(success=True, backup_id=fingerprint, summary=config_transfer.summary(bundle))
+        if (not isinstance(payload.get('backup_id'), str) or
+                not secrets.compare_digest(payload['backup_id'], fingerprint)):
+            raise config_transfer.TransferError('请先预览当前备份，再确认覆盖导入')
+        if not credentials_lock.acquire(blocking=False):
+            return jsonify(success=False, error='正在核验账户，请等待结束后导入'), 409
+        try:
+            with execution_console.lock, execution_lease(ROOT / 'data/runtime.lock'), state_lock, strategy.lock:
+                if (trading_status['running'] or execution_console.status()['running'] or
+                        any(p.status != 'closed' for p in strategy.positions) or config_transfer.pending_state(ROOT)):
+                    return jsonify(success=False, error='请先停止实盘并处理本机未平仓或待核对订单，再导入配置'), 409
+                execution_console.migration_pending_restart = True
+                try:
+                    prefs = config_transfer.restore(ROOT, bundle)
+                except Exception:
+                    execution_console.migration_pending_restart = False
+                    raise
+                migration_restart_required = True
+                credentials_verified, lighter_verification, platform_verification = False, {}, {}
+        finally:
+            credentials_lock.release()
+        diagnostics.record('CONFIG_BACKUP_IMPORTED')
+        has_positions = config_transfer.summary(bundle)['open_positions'] > 0
+        return jsonify(success=True, restart_required=True, live_enabled=False, preferences=prefs,
+                       message=('配置、持仓及历史已恢复。请先停止旧电脑的自动交易，再重启本项目；'
+                                '未平仓会自动只读核对，通过后手动恢复监控。' if has_positions else
+                                '配置与记录已恢复。请重启项目，再只读核验账户；实盘保持关闭。'))
+    except config_transfer.TransferError as exc:
+        return jsonify(success=False, error=str(exc)), 400
+    except RuntimeError:
+        return jsonify(success=False, error='执行或核验进程尚未结束，请停止后再备份或导入'), 409
+    except Exception:
+        # Never send parser/crypto/filesystem exception text or payloads to logs.
+        return jsonify(success=False, error='备份操作失败；请检查本机文件权限和依赖，实盘未开启'), 503
+    finally:
+        config_transfer_lock.release()
 
 
 @app.route('/api/config', methods=['GET', 'POST'])
@@ -1404,7 +1508,9 @@ def dashboard_snapshot():
 
 @app.route('/api/health')
 def health():
+    from src.common.release_info import release_info
     return jsonify(service='hedge-monitor', version=2, mode='monitor',
+                   release=release_info(),
                    monitoring=bool(monitor_thread and monitor_thread.is_alive()))
 
 
@@ -1427,6 +1533,23 @@ def dashboard_stream():
             market_demand.release(token)
     return Response(stream_with_context(events()), mimetype='text/event-stream',
                     headers={'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no'})
+
+
+@app.get('/api/history-availability')
+def chart_history_availability():
+    from src.api_v2.adapters import canonical_perpetual
+    from src.web.history_availability import history_availability
+    symbol = request.args.get('symbol', '').strip()
+    pair = request.args.get('pair', '').strip() or None
+    venues = tuple(filter(None, request.args.get('venues', '').split(',')))
+    if (not symbol or len(symbol) > 64 or (pair and len(pair) > 128)
+            or len(venues) > 20 or any(len(venue) > 64 for venue in venues)):
+        return jsonify(error='历史范围参数无效'), 400
+    try:
+        return jsonify(history_availability(ROOT / 'data/multi_venue_history.sqlite',
+                                           canonical_perpetual(symbol), pair, venues))
+    except sqlite3.Error:
+        return jsonify(error='历史跨度暂不可用'), 503
 
 
 @app.route('/api/history/<symbol>')
@@ -1599,6 +1722,8 @@ def _write_platform_verification(venue, report):
 def refresh_saved_verifications():
     """Refresh saved account/fee evidence in the background, read-only."""
     global credentials_verified, lighter_verification, credentials_last_result
+    if migration_restart_required:
+        return
     from dotenv import dotenv_values
     stored = dotenv_values(credentials_path)
     # Core Lighter evidence is kept in the execution profile; this refresh
@@ -1680,6 +1805,10 @@ def start_monitor():
 
 
 if __name__ == '__main__':
+    import atexit
+    from src.common.maintenance import Maintenance
+    housekeeping = Maintenance(ROOT).start()
+    atexit.register(housekeeping.close)
     from src.common.quote_clock import quote_clock
     quote_clock.start()
     init_system()

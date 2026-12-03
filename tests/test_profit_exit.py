@@ -12,6 +12,24 @@ from test_spread_grid import GridTrader
 
 
 class ProfitExitTests(unittest.TestCase):
+    def test_final_limit_plan_uses_profit_room_without_changing_signal_or_floor(self):
+        import copy
+        estimate = self.s._single_exit_estimate(self.p)
+        before = copy.deepcopy(estimate)
+        plan = self.s._allocate_exit_profit_room(estimate)
+        self.assertEqual(estimate, before)
+        self.assertTrue(self.s._single_profit_ok(plan))
+        self.assertLess(plan['net_pnl_usdc'], estimate['net_pnl_usdc'])
+        self.assertGreater(plan['net_pnl_usdc'], 0)
+        for name, leg in plan['legs'].items():
+            self.assertGreaterEqual(leg['slippage_bps'], estimate['legs'][name]['slippage_bps'])
+            self.assertLessEqual(leg['slippage_bps'], self.s.slippage_tolerance)
+        self.assertAlmostEqual(plan['reference_net_pnl_usdc'] - plan['movement_cost_usdc'], plan['net_pnl_usdc'])
+        estimate['exit_policy'] = {'min_profit_usdc': estimate['net_pnl_usdc'] * .8, 'min_profit_bps': 0,
+                                   'cost_reserve_usdc': 0}
+        self.assertGreaterEqual(self.s._allocate_exit_profit_room(estimate)['net_pnl_usdc'],
+                                estimate['exit_policy']['min_profit_usdc'])
+
     def test_faster_monitor_estimate_skips_quote_stage_writes_and_preserves_profit_math(self):
         expected = self.s._single_exit_estimate(self.p)
         with patch.object(self.s.history, 'append') as append:
@@ -115,6 +133,9 @@ class ProfitExitTests(unittest.TestCase):
         expected = (100.2-buy_limit) + (sell_limit-100) - .01 - .02
         expected -= buy_limit/10000 + sell_limit*4/10000
         self.assertAlmostEqual(estimate['net_pnl_usdc'], expected)
+        self.assertEqual(estimate['legs']['variational']['funding_usdc'], -.02)
+        self.assertEqual(sum(leg['funding_usdc'] for leg in estimate['legs'].values()),
+                         estimate['funding_usdc'])
         self.assertTrue(self.s._single_profit_ok(estimate))
         self.s.close_min_profit_usdc = expected + .001
         self.assertIsNone(self.s.close_reason(self.p))
@@ -128,12 +149,13 @@ class ProfitExitTests(unittest.TestCase):
 
     def test_profitable_exit_pins_both_reduce_only_orders_to_checked_bounds(self):
         self.assertEqual(self.s.close_reason(self.p), '价差收敛')
+        approved = self.s._allocate_exit_profit_room(self.s._single_exit_estimate(self.p))
         with patch.object(self.a, 'place_order', wraps=self.a.place_order) as a, \
                 patch.object(self.b, 'place_order', wraps=self.b.place_order) as b:
             self.assertTrue(self.s.close_position(self.p, '价差收敛'))
-        for call in (a.call_args, b.call_args):
+        for name, call in (('variational', a.call_args), ('lighter', b.call_args)):
             self.assertTrue(call.kwargs['reduce_only'])
-            self.assertEqual(call.kwargs['slippage_bps'], 2)
+            self.assertEqual(call.kwargs['slippage_bps'], approved['legs'][name]['slippage_bps'])
             self.assertLessEqual(call.kwargs['quote']['submit_deadline_monotonic']-time.monotonic(), 2)
             self.assertEqual(call.kwargs['price'], 100)
         self.assertEqual(a.call_args.args[1], 'buy')
@@ -218,9 +240,11 @@ class ProfitExitTests(unittest.TestCase):
     def test_slow_settlement_result_does_not_claim_current_coverage(self):
         key = (id(self.a), self.p.symbol, self.p.open_time.isoformat())
         self.s._exit_funding_cache[key] = (time.monotonic(),
-            {'complete': True, 'funding_usdc': 100}, time.monotonic()-6)
+            {'complete': True, 'funding_usdc': 100}, time.monotonic()-91)
+        # Final submission must reject the stale cache. A monitoring refresh
+        # may now legitimately replace it with a newly observed settlement.
         with self.assertRaises(PositionReadUnavailable):
-            self.s._single_exit_estimate(self.p)
+            self.s._single_exit_funding(self.p, allow_refresh=False)
 
     def test_nonpositive_and_nonfinite_profit_never_pass_even_with_zero_threshold(self):
         for value in (0, -.01, float('inf'), float('nan')):

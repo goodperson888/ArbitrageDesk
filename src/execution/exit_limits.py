@@ -73,3 +73,43 @@ def allocate_close_movement(legs, ceiling):
         leg['slippage_bps'] = min(ceiling, leg['impact_bps'] + movement)
         leg['bound'] = leg['reference_price'] * (
             1 + (1 if leg['side'] == 'buy' else -1) * leg['slippage_bps'] / 10000)
+
+
+def allocate_close_profit(legs, ceiling, margin_usdc, minimum_bps=0):
+    """Use existing profit room for IOC protection, below each configured cap.
+
+    Keep ten percent of the surplus and charge conservatively for the bps
+    profit floor as well. No price fetch, new reserve or entry penalty occurs.
+    """
+    if len(legs) != 2 or not math.isfinite(margin_usdc) or margin_usdc <= 0:
+        return
+    remaining = margin_usdc * .9
+    costs, capacity = {}, {}
+    for name, leg in legs.items():
+        rate = leg['reference_price'] * float(leg['quote']['size']) / 10000
+        rate *= 1 + (leg['fee_bps'] + abs(minimum_bps)) / 10000
+        if not math.isfinite(rate) or rate <= 0:
+            return
+        costs[name] = rate
+        capacity[name] = max(0, ceiling - leg['slippage_bps']) * rate
+    active = {name for name in legs if capacity[name] > 0}
+    allocations = dict.fromkeys(legs, 0.)
+    # Two legs: at most one redistribution after a leg reaches its cap.
+    while active and remaining > 1e-12:
+        total = sum(legs[name]['liquidity_weight'] for name in active)
+        if not math.isfinite(total) or total <= 0:
+            return
+        batch = {name: min(capacity[name], remaining * legs[name]['liquidity_weight'] / total)
+                 for name in active}
+        spent = sum(batch.values())
+        for name, value in batch.items():
+            allocations[name] += value
+            capacity[name] -= value
+        remaining -= spent
+        active = {name for name in active if capacity[name] > 1e-12}
+        if spent <= 1e-12:
+            break
+    for name, leg in legs.items():
+        leg['slippage_bps'] = min(ceiling, leg['slippage_bps'] + allocations[name] / costs[name])
+        leg['bound'] = leg['reference_price'] * (
+            1 + (1 if leg['side'] == 'buy' else -1) * leg['slippage_bps'] / 10000)

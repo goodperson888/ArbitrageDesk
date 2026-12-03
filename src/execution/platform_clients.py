@@ -40,6 +40,6 @@ def build_lighter_session(venue: str, credentials: LighterCredentials,
     sdk = SDKLoop(lambda: OfficialSDKTransport.from_credentials(
         credentials.account_index, credentials.key_index, credentials.private_key,
         url=deployment.rest_url, proxy_url=proxy_url,
-        chain_id=deployment.signing_chain_id))
+        chain_id=deployment.signing_chain_id), read_gateway=public.client.read_gateway)
     return public, sdk
 

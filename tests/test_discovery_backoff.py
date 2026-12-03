@@ -103,10 +103,13 @@ class DiscoveryBackoffTests(unittest.TestCase):
             self.assertEqual(client.bbo.call_count, 1)
             client.bbo.side_effect = None
             client.bbo.return_value = {'bid': 99, 'ask': 101, 'updated_at': utc_now()}
+            client.orderbook.return_value = {'fetched_at': utc_now(),
+                'bids': [{'price': 99, 'size': 1}], 'asks': [{'price': 101, 'size': 1}]}
             self.assertEqual(adapter.get_market_price('SUI'), 100)
             self.assertEqual(adapter.get_position_mark_snapshot('AVAX')['bid'], 99)
             adapter.get_sizing_book('AVAX')
-            client.orderbook.assert_called_once_with('AVAX')
+            self.assertEqual(client.orderbook.call_args_list,
+                             [unittest.mock.call('AVAX', monitor=True), unittest.mock.call('AVAX')])
         with patch('src.common.discovery.time.monotonic', return_value=130):
             self.assertEqual(adapter.get_market_price('AVAX'), 100)
         client.submit.assert_not_called()

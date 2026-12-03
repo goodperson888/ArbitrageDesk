@@ -96,6 +96,23 @@ class RollbackExplanationTests(unittest.TestCase):
         self.assertIsNone(report['legs'][0]['requested_size'])
         self.assertIn('保护限价下对冲净价差：未知', report['text'])
 
+    def test_entry_and_hedge_quote_age_versions_and_unwind_waits_are_visible(self):
+        evidence = dict(first=dict(venue='lighter', age_ms=100, received_age_ms=80, offset=5, nonce=9),
+                        second=dict(venue='arcus', age_ms=500, received_age_ms=450),
+                        updated_skew_ms=400, received_skew_ms=370)
+        self.append('entry_requoted', quote_evidence=evidence)
+        self.append('hedge_decision', quote_evidence=evidence, decision='unwind')
+        self.append('close_batch_started', unwind_preparation_ms=200,
+                    unwind_account_read_ms=150, unwind_read_resume_ms=20)
+        report = self.report()
+        self.assertEqual(report['quote_evidence']['entry'], evidence)
+        self.assertIn('入场复核 · Lighter：行情年龄 100 ms', report['text'])
+        self.assertIn('第二腿复核双边更新时间差 400 ms', report['text'])
+        self.assertIn('offset/nonce 5/9', report['text'])
+        self.assertIn('回补账户读取：150 ms', report['text'])
+        self.assertIn('回补读取完成→协调恢复：20 ms', report['text'])
+        self.assertIn('回补准备→平仓意图落盘：200 ms', report['text'])
+
     def test_journal_recovers_requested_quantity_with_actual_venue(self):
         journal = OrderJournal(self.root / 'execution_orders.sqlite')
         journal.reserve('arcus', 'not-exposed', 'position-l', dict(size='1.5'))

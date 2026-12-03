@@ -12,7 +12,7 @@ from src.common.market_data import utc_now
 
 
 QUOTE_FIELDS = ('bid', 'ask', 'bid_vwap', 'ask_vwap', 'updated_at', 'source', 'fee_bps',
-                'received_at', 'exchange_at', 'time_basis', 'market_id', 'offset', 'nonce')
+                'received_at', 'exchange_at', 'exchange_updated_at', 'time_basis', 'market_id', 'offset', 'nonce')
 SCALARS = frozenset((
     'decision_id', 'position_id', 'execution_id', 'symbol', 'reason', 'observed_at',
     'mode', 'target_mode', 'effective_target', 'basis', 'tolerance_bps',

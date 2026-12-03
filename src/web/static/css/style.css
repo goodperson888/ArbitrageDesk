@@ -323,3 +323,17 @@ summary{font-size:12px}button{border-radius:7px;transition:background .18s,borde
 
 .history-estimate-stale { color: var(--muted, #94a3b8); }
 #execution-position-monitor { overflow-wrap: anywhere; line-height: 1.7; }
+
+/* History date inputs stay outside the refreshed table to preserve editing focus. */
+.history-date-tools,.history-date-tools>span:not([hidden]){display:flex;align-items:end;gap:8px;flex-wrap:wrap}.history-date-tools{margin:10px 0}.history-date-tools label{display:flex;flex-direction:column;gap:4px;color:var(--muted);font-size:12px}.history-date-tools input,.history-date-tools select{min-height:36px;width:auto;max-width:100%}.history-date-tools button{min-height:36px}.history-date-tools [hidden]{display:none}.history-pnl-detail p{white-space:pre-line;line-height:1.8}.execution-history-summary .pnl-positive{color:var(--teal)}.execution-history-summary .pnl-negative{color:var(--rose)}.execution-history-summary>div:focus-visible{outline:2px solid var(--teal);outline-offset:2px}#history-date-feedback{color:var(--amber);font-size:12px}
+.drawer-history-controls { position:relative; display:flex; align-items:center; flex-wrap:wrap; gap:12px; margin-top:16px; }
+.drawer-history-controls label { display:flex; flex-direction:row; align-items:center; flex-wrap:wrap; gap:10px; font-size:13px; }
+.drawer-history-controls select { min-height:36px; width:auto; max-width:100%; }
+.history-availability { overflow-wrap:anywhere; }
+.history-availability-row { display:flex; align-items:center; gap:8px; }
+.history-range-help { position:relative; display:inline-flex; flex:none; align-items:center; }
+.history-range-help>button { padding:0; min-width:28px; width:28px; min-height:28px; height:28px; border-radius:50%; background:transparent; border:1px solid var(--border); color:var(--muted); }
+.history-range-tooltip { display:none; position:absolute; z-index:20; top:100%; left:0; width:min(320px,calc(100vw - 40px)); padding:10px; background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:6px; font-size:12px; font-weight:400; white-space:normal; pointer-events:none; box-shadow:0 6px 20px #0006; }
+.history-range-help>button:hover+.history-range-tooltip,.history-range-help>button:focus-visible+.history-range-tooltip { display:block; }
+.drawer-history-controls .history-range-help { position:static; }
+.drawer-history-controls .history-range-tooltip { left:0; right:auto; }

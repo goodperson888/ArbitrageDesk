@@ -18,6 +18,25 @@ from test_market_data import stats, lighter_stats, session_for
 
 
 class WebTests(unittest.TestCase):
+    def test_history_period_filters_closed_rows_but_keeps_live_exposure(self):
+        from test_history_period import row
+        opened = dict(row('live'), status='open', closed_time=None, unrealized_pnl_usdc=-3)
+        book = {'open_positions': [opened], 'closed_positions': [
+            row('inside', closed_time='2026-11-23T00:01:00+08:00'),
+            row('outside', closed_time='2026-11-22T23:59:59+08:00')]}
+        before = copy.deepcopy(book)
+        with patch.object(web.strategy, 'get_execution_overview', return_value=book):
+            response = self.client.get('/api/execution-history?date_range=custom&start_date=2026-11-23&end_date=2026-11-23')
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertEqual([r['id'] for r in data['closed_positions']], ['inside'])
+        self.assertEqual([r['id'] for r in data['open_positions']], ['live'])
+        self.assertAlmostEqual(data['period_summary']['net_pnl_usdc'], .85)
+        self.assertEqual(data['period']['timezone'], 'Asia/Shanghai')
+        self.assertTrue(data['closed_positions'][0]['pnl_by_venue'])
+        self.assertEqual(book, before)
+        self.assertEqual(self.client.get('/api/execution-history?date_range=custom&start_date=bad&end_date=2026-11-23').status_code, 400)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.path = Path(self.temp.name)/'config.yaml'

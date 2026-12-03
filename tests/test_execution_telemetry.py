@@ -8,6 +8,17 @@ from src.variational.execution import VariationalExecutionAdapter
 from src.common.market_data import utc_now
 
 class TelemetryTests(unittest.TestCase):
+    def test_account_revision_rejection_keeps_safe_reason_inside_submission_wrapper(self):
+        reason = 'Arcus 账户读取期间状态已变化，请重新核对'
+        prefix = '提交前账户检查失败，未发送订单：'
+        self.assertEqual(safe_reason(ValueError(prefix + reason)), reason)
+        self.assertNotIn('secret', safe_reason(ValueError(prefix + reason + ' secret=token')))
+
+    def test_shared_account_timeout_preserves_only_fixed_safe_reason(self):
+        reason = 'Arcus 等待共享账户读取超时，原请求仍在进行'
+        self.assertEqual(safe_reason(TimeoutError(reason)), reason)
+        self.assertNotIn('secret', safe_reason(TimeoutError(reason+' secret=token')))
+
     def test_unknown_errors_are_redacted_and_stage_is_timed(self):
         with tempfile.TemporaryDirectory() as tmp:
             h=TradeHistory(Path(tmp)/'events.sqlite')
@@ -40,6 +51,19 @@ class TelemetryTests(unittest.TestCase):
         for unsafe in (message + ' secret-token=abcdef', message.replace('0.02', 'secret-token'),
                        message.replace('Arcus', 'secret-token'), message.replace('0.01', '1' * 41)):
             self.assertNotEqual(safe_reason(ValueError(unsafe)), unsafe)
+
+    def test_mainnet_minimum_failure_preserves_platform_and_numeric_constraint(self):
+        message = 'Lighter 主网 最小下单条件不满足: 数量 169.4 < 50.0 或名义金额 9.280579 < 10'
+        self.assertEqual(safe_reason(ValueError(message)), message)
+        for unsafe in (message+' secret=token', message.replace('169.4', 'NaN'),
+                       message.replace('169.4', '1'*41), message.replace('主网', 'secret')):
+            self.assertNotEqual(safe_reason(ValueError(unsafe)), unsafe)
+
+    def test_margin_rejections_keep_only_fixed_safe_reasons(self):
+        for message in ('可用保证金不足以覆盖本次开仓需求', 'Arcus 可用保证金不足以覆盖本次开仓需求',
+                        '账户保证金预算依据无效，首腿未提交', '账户快照读取失败，正在等待重查'):
+            self.assertEqual(safe_reason(ValueError(message)), message)
+            self.assertNotEqual(safe_reason(ValueError(message+' secret=token')), message+' secret=token')
     def test_base_quantity_quote_needs_no_public_price_or_order(self):
         form,reader,public=Mock(),Mock(),Mock()
         form.assert_market=Mock(return_value='ETH')

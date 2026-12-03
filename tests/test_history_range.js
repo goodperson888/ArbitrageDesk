@@ -1,0 +1,32 @@
+'use strict';
+const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const requests=[];
+const context=vm.createContext({window:{},Date,URLSearchParams,
+    fetch:(url)=>new Promise(resolve=>requests.push({url,resolve}))});
+vm.runInContext(fs.readFileSync('src/web/static/js/history_range.js','utf8'),context);
+const ui=context.window.HistoryRangeUI,now=Date.now()/1000,day=86400;
+assert.match(ui.describe(90*day,{first_timestamp:now-10*day,last_timestamp:now}),/近 90 天.*本地历史跨度 10.0 天.*尚未积累满/);
+assert.match(ui.describe(day,{first_timestamp:now-10*day,last_timestamp:now}),/本地历史跨度 10.0 天/);
+assert.doesNotMatch(ui.describe(day,{first_timestamp:now-10*day,last_timestamp:now}),/尚未积累满/);
+assert.match(ui.describe(day,{first_timestamp:now-10*day,last_timestamp:now-2*day}),/所选范围内暂无历史/);
+assert.match(ui.describe(day,{first_timestamp:null,last_timestamp:null}),/尚无本地历史/);
+assert.match(ui.describe(day,null),/暂不可用/);
+assert.match(ui.describe(day,{}),/暂不可用/,'malformed metadata cannot mean empty history');
+assert.doesNotMatch(ui.describe(day,null),/尚无|0.0 天/,'failed reads are not empty history');
+const node={};ui.paint(node,90*day,{first_timestamp:now-10*day,last_timestamp:now});
+assert.match(node.title,/跨度可能含缺口/);
+assert.match(ui.retentionNote,/不改变策略统计窗口或已有仓位目标/);
+(async()=>{
+    const first=ui.load('GME',{pair:'arcus->lighter'});
+    const same=ui.load('GME',{pair:'arcus->lighter'});
+    assert.equal(requests.length,1,'coalesce local extent requests');
+    assert.match(requests[0].url,/^\/api\/history-availability\?/,'no exchange calls');
+    requests[0].resolve({ok:true,json:async()=>({first_timestamp:1,last_timestamp:2})});
+    assert.deepEqual(await first,await same);
+    await ui.load('GME',{pair:'arcus->lighter'});assert.equal(requests.length,1);
+    const other=ui.load('GME',{pair:'lighter->arcus'});assert.equal(requests.length,2);
+    requests[1].resolve({ok:false});assert.equal(await other,null);
+    const retry=ui.load('GME',{pair:'lighter->arcus'});assert.equal(requests.length,3);
+    requests[2].resolve({ok:true,json:async()=>({first_timestamp:null,last_timestamp:null})});await retry;
+    console.log('History display ranges, incomplete/unknown evidence and local request coalescing: PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});

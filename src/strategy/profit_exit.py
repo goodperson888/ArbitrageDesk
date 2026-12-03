@@ -2,7 +2,7 @@
 import math
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from datetime import datetime
 from contextlib import contextmanager
 
@@ -12,12 +12,84 @@ from src.execution.orders import fresh_quote, SubmissionWindowExpired
 from src.common.market_data import utc_now
 from src.execution.close_diagnostics import quote_snapshot
 from src.strategy.position_routes import for_position
+from src.execution.funding_cache import funding_entry, usable_funding
+from src.execution.exit_limits import allocate_close_profit
 
 
 NORMAL_EXIT_REASONS = frozenset(('价差收敛', '盈利条件', '价差收敛且达到盈利'))
 
 
 class ProfitExitMixin:
+    def _refresh_profit_close_estimate(self, position, estimate):
+        """Reprice the entire pair from newer memory depth, never from REST."""
+        if estimate.get('position_fingerprint', self._exit_fingerprint(position)) != self._exit_fingerprint(position):
+            raise PositionReadUnavailable('持仓或开仓费用已变化，等待重新核验净盈利')
+        quotes, changed = [], False
+        for name, trader in zip(('variational', 'lighter'), self.position_traders(position)):
+            quote = estimate['legs'][name]['quote']
+            size = getattr(position, name + '_size')
+            cached = getattr(type(trader), 'cached_sizing_book', None)
+            build = getattr(type(trader), 'quote_from_sizing_book', None)
+            book = cached(trader, position.symbol, size) if callable(cached) and callable(build) else None
+            book_age = age_seconds(book.get('fetched_at')) if isinstance(book, dict) else None
+            old_age = age_seconds(quote.get('updated_at'))
+            if book_age is not None and 0 <= book_age <= 2 and (old_age is None or book_age <= old_age):
+                newer = build(trader, position.symbol, size, book)
+                fresh_quote(newer, position.symbol, size)
+                # Fee/size/price changes at the same timestamp count too.
+                if any(newer.get(key) != quote.get(key) for key in (
+                        'updated_at', 'bid', 'ask', 'bid_vwap', 'ask_vwap', 'fee_bps', 'sizing_book')):
+                    quote, changed = newer, True
+            elif callable(cached) and callable(build):
+                reference = getattr(type(trader), 'cached_reference_quote', None)
+                latest = reference(trader, position.symbol) if callable(reference) else None
+                age = age_seconds(latest.get('updated_at')) if isinstance(latest, dict) else None
+                if (age is not None and 0 <= age <= 2 and (old_age is None or age < old_age)
+                        and latest.get('updated_at') != quote.get('updated_at')):
+                    # A newer BBO that cannot cover this quantity must not
+                    # authorize the pair using a superseded deeper quote.
+                    raise PositionReadUnavailable('最新盘口无法覆盖本次数量，等待足量双腿报价')
+            quotes.append(quote)
+        if changed:
+            funding = self._single_exit_funding(position, allow_refresh=False)
+            refreshed = self._executable_exit_estimate(position, funding_by_leg=funding,
+                                                       record_stages=False, quotes=quotes)
+            if refreshed is None:
+                raise PositionReadUnavailable('最新双腿盘口、费率或执行预算无法核验')
+            refreshed['position_fingerprint'] = self._exit_fingerprint(position)
+            if 'exit_policy' in estimate:
+                refreshed['exit_policy'] = deepcopy(estimate['exit_policy'])
+            estimate = refreshed
+        if not position.grid_cycle_id:
+            self._validate_single_exit_plan(position, estimate)
+            if changed:
+                self._pin_exit_quote_window(estimate)
+        return estimate
+
+    def _allocate_exit_profit_room(self, estimate):
+        """Final submit only: preserve signal estimates and the same profit floor."""
+        plan = deepcopy(estimate)
+        policy = plan.get('exit_policy', {})
+        minimum_bps = policy.get('min_profit_bps', self.close_min_profit_bps)
+        minimum = (policy.get('min_profit_usdc', self.close_min_profit_usdc)
+                   + policy.get('cost_reserve_usdc', self.close_cost_reserve_usdc))
+        legs = plan['legs']
+        notional = sum(leg['bound'] * float(leg['quote']['size']) for leg in legs.values())
+        margin = plan['net_pnl_usdc'] - max(minimum, minimum_bps * notional / 10000)
+        before = {name: leg['bound'] for name, leg in legs.items()}
+        allocate_close_profit(legs, self.slippage_tolerance, margin, minimum_bps)
+        for name, leg in legs.items():
+            delta = (leg['bound'] - before[name]) * float(leg['quote']['size'])
+            fee = delta * leg['fee_bps'] / 10000
+            plan['net_pnl_usdc'] += delta * (1 if leg['side'] == 'sell' else -1) - fee
+            plan['closing_fee_usdc'] += fee
+        notional = sum(leg['bound'] * float(leg['quote']['size']) for leg in legs.values())
+        plan['net_pnl_bps'] = plan['net_pnl_usdc'] / max(notional, 1e-12) * 10000
+        plan['movement_cost_usdc'] = plan['reference_net_pnl_usdc'] - plan['net_pnl_usdc']
+        # Rounding or a malformed floor must never convert an allowed plan
+        # to an unprofitable order, nor silently tighten the entry strategy.
+        return plan if self._single_profit_ok(plan) else estimate
+
     @contextmanager
     def _exit_funding_guard(self, allow_wait):
         acquired = self._exit_funding_lock.acquire(blocking=allow_wait)
@@ -123,43 +195,33 @@ class ProfitExitMixin:
     def _single_exit_funding(self, position, *, allow_refresh=True):
         """Bound private settlement reads independently from frequent WS quotes.
 
-        Only complete, finite results up to five seconds old are usable. Cache
-        failures too, so a missing settlement does not turn into a request storm.
+        Complete funding is refreshed in the background every 30 seconds;
+        observation expiry and known settlement boundaries remain enforced.
         Funding is fetched before quotes so slow settlement reads cannot renew
         an old executable book's timestamp.
         """
         result = {}
         traders = (('variational', self.variational_trader), ('lighter', self.lighter_trader))
+        if allow_refresh:
+            self._exit_funding_reads.request([
+                funding_entry(trader, position, leg) for leg, trader in traders],
+                wait_seconds=.35 if self.position_monitor is None else 0)
         with self._exit_funding_guard(allow_refresh):
-            missing = {}
             for leg, trader in traders:
                 key = (id(trader), position.symbol, position.open_time.isoformat())
                 cached = self._exit_funding_cache.get(key)
-                if not cached or time.monotonic()-cached[0] > 5:
-                    missing[key] = trader
-            def read(trader):
-                observed = time.monotonic()
-                reader = getattr(trader, 'reconcile_funding', None)
-                try:
-                    settlement = reader(position.symbol, position.open_time, datetime.now()) if callable(reader) else None
-                except Exception:
-                    settlement = None
-                return time.monotonic(), settlement, observed
-            if missing:
-                if not allow_refresh:
+                if not usable_funding(cached, time.monotonic()):
                     raise PositionReadUnavailable('资金费快照待后台更新；本次不阻塞平仓发送')
-                with ThreadPoolExecutor(max_workers=len(missing)) as pool:
-                    futures = {key:pool.submit(read,trader) for key,trader in missing.items()}
-                    for key,future in futures.items():
-                        self._exit_funding_cache[key] = future.result()
-            for leg, trader in traders:
-                key = (id(trader), position.symbol, position.open_time.isoformat())
-                cached = self._exit_funding_cache.get(key)
                 settlement, observed = cached[1], cached[2]
                 if (not isinstance(settlement, dict) or settlement.get('complete') is not True
                         or isinstance(settlement.get('funding_usdc'), bool)
-                        or time.monotonic() - observed > 5):
+                        or settlement.get('_generation', (None, 0))[0] not in
+                           (None, funding_entry(trader, position, leg)[4])):
                     raise PositionReadUnavailable('净盈利检查等待完整资金费记录')
+                if getattr(position, 'grid_cycle_id', None):
+                    settlement = self._allocate_layer_funding(settlement, position, leg)
+                    if not settlement or settlement.get('complete') is not True:
+                        raise PositionReadUnavailable('净盈利检查等待完整资金费记录')
                 try:
                     amount = float(settlement['funding_usdc'])
                 except (KeyError, TypeError, ValueError):
@@ -192,15 +254,19 @@ class ProfitExitMixin:
         self._validate_single_exit_plan(position, estimate)
         # A later account check must not extend either quote beyond the
         # two-second execution window. Both transports enforce this deadline.
+        self._pin_exit_quote_window(estimate)
+        estimate['position_fingerprint'] = self._exit_fingerprint(position)
+        if position.entry_target and position.entry_target.get('channel'):
+            estimate['exit_policy'] = position.entry_target['channel'].get('close_policy',{})
+        return estimate
+
+    @staticmethod
+    def _pin_exit_quote_window(estimate):
         remaining = min(2 - age_seconds(leg['quote']['updated_at']) for leg in estimate['legs'].values())
         deadline = time.monotonic() + max(0, remaining)
         for leg in estimate['legs'].values():
             leg['quote']['submit_deadline_monotonic'] = min(
                 deadline, leg['quote']['submit_deadline_monotonic'])
-        estimate['position_fingerprint'] = self._exit_fingerprint(position)
-        if position.entry_target and position.entry_target.get('channel'):
-            estimate['exit_policy'] = position.entry_target['channel'].get('close_policy',{})
-        return estimate
 
     @staticmethod
     def _validate_single_exit_plan(position, estimate):

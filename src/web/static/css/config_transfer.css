@@ -1,0 +1,9 @@
+#config-transfer-settings .settings-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+#config-transfer-settings label{min-width:0}
+#config-transfer-settings form{padding:12px 0}
+#config-transfer-settings form+form{border-top:1px solid var(--border)}
+#config-transfer-settings button{min-height:44px}
+#config-transfer-settings input{min-height:40px}
+#config-transfer-settings [role="status"]:not(:empty),#config-import-preview{margin-top:10px;overflow-wrap:anywhere}
+#config-import-button{margin-top:10px}
+@media(max-width:600px){#config-transfer-settings .settings-grid{grid-template-columns:minmax(0,1fr)}}

@@ -27,6 +27,7 @@ class ArcusDiscoveryPacingTests(unittest.IsolatedAsyncioTestCase):
         self.client.market = Mock(side_effect=lambda symbol: dict(symbol=symbol+'-USD'))
         self.client.http = Mock()
         payload = dict(bestBid=dict(price='99', size='5'), bestAsk=dict(price='101', size='5'),
+                       bids=[['99', '5']], asks=[['101', '5']],
                        timestamp=int(datetime.now(timezone.utc).timestamp()*1e6))
         self.response = httpx.Response(200, json=payload,
                                        request=httpx.Request('GET', 'https://exchange.test/bbo'))

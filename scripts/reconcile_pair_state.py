@@ -62,6 +62,7 @@ def main():
         # responses, account data, URLs with credentials, or private keys.
         message = str(exc)
         safe = {
+            '当前平台账户与导入持仓的原账户不一致',
             '已有执行进程持有锁',
             '存在未核对订单；请先核对成交回执',
             '未确认两平台账户空仓且本次市场无挂单',

@@ -89,12 +89,17 @@ class PositionRecoveryTests(unittest.TestCase):
         self.assertEqual(strategy.history.recent()[0]['event'], 'position_resumed')
         strategy.reconcile_open_positions = Mock(return_value='ok')
         strategy.close_reason = Mock(return_value='价差收敛')
-        strategy.close_position = Mock(side_effect=lambda p, **kw: setattr(p, 'status', 'closed'))
+        def close(candidates, **kwargs):
+            for item, reason in candidates:
+                item.status = 'closed'
+            return {item.id: True for item, reason in candidates}
+        strategy.close_positions = Mock(side_effect=close)
         worker = ExecutionWorker(strategy, ['OTHER'], self.root/'worker.lock', self.root/'STOP',
                                  live=True, close_only=True)
         with patch.object(worker, '_attempt_candidates') as discover:
             worker.run(max_cycles=1)
-        strategy.close_position.assert_called_once_with(position, reason='价差收敛')
+        strategy.close_positions.assert_called_once()
+        self.assertEqual(strategy.close_positions.call_args.args[0], [(position, '价差收敛')])
         discover.assert_not_called()
         first.place_order.assert_not_called()
         second.place_order.assert_not_called()

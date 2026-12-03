@@ -35,6 +35,7 @@ class ExecutionConsole:
         self._reconcile_guard = threading.Lock()
         self._reconcile_thread = None
         self._history_guard = threading.Lock()
+        self.migration_pending_restart = False
 
     def status(self):
         if not self.state_path.exists():
@@ -317,6 +318,8 @@ class ExecutionConsole:
         attempt = 0
         state_venues = list(state_venues or venues)
         while True:
+            if self.migration_pending_restart:
+                return
             try:
                 current = json.loads(self.state_path.read_text())
             except (OSError, TypeError, ValueError):
@@ -339,6 +342,8 @@ class ExecutionConsole:
                 # button so two checks cannot write the pair state together.
                 from src.execution.journal import execution_lease
                 with self.lock, execution_lease(self.root/'data/runtime.lock'):
+                    if self.migration_pending_restart:
+                        return
                     from src.execution.position_recovery import resume_proof_valid
                     saved = json.loads(self._pair_state_path(state_venues).read_text())
                     if not self.stop_path.exists() and resume_proof_valid(saved, venues):
@@ -388,6 +393,8 @@ class ExecutionConsole:
 
     def _maybe_start_auto_reconcile(self, data):
         """Start one read-only watcher for a stale signed-venue execution."""
+        if self.migration_pending_restart:
+            return
         venues = list(data.get('venues') or [])
         if data.get('running') or len(venues) < 2 or not set(venues) <= {'lighter', 'lighter_rh', 'arcus'}:
             return

@@ -742,17 +742,33 @@
             } else {
                 const venueNames={lighter:'Lighter 主网',lighter_rh:'Lighter RH',arcus:'Arcus',standx:'StandX',variational:'Variational'};
                 const affected=[...new Set(positions.filter(p=>p.account_status!=='ready').map(p=>p.symbol))];
-                const recovery=Object.values(pending?.legs||{}).filter(leg=>leg.account?.status==='pending').map(leg=>{
+                const seen=new Set();
+                const blockedLegs=positions.filter(p=>p.account_status!=='ready')
+                    .flatMap(p=>Object.values(p.legs||{})).filter(leg=>leg.account?.status==='pending')
+                    .filter(leg=>{
+                        const key=leg.venue+'|'+(leg.account.error||'');
+                        if(seen.has(key)) return false;
+                        seen.add(key); return true;
+                    }).sort((a,b)=>Number(Boolean(b.account.error))-Number(Boolean(a.account.error)));
+                const primary=blockedLegs[0];
+                if(primary?.account.error) {
+                    const cause=primary.account.error;
+                    heading='新开仓暂停 · '+(venueNames[primary.venue]||primary.venue)+' · '+
+                        (/验证码/.test(cause)?'验证码拦截':/429/.test(cause)?'接口限流':
+                            /超时|Timeout/.test(cause)?'账户读取超时':'账户核验受阻');
+                }
+                const recovery=blockedLegs.map(leg=>{
                     const account=leg.account;
                     return (venueNames[leg.venue]||leg.venue)+'：'+(account.error||'等待账户核验')+
+                        (account.reading?'，正在重试':Number.isFinite(account.retry_in_seconds)?'，'+Math.ceil(account.retry_in_seconds)+' 秒后重试':'')+
                         (Number.isFinite(account.blocked_for_seconds)?'，已持续 '+Math.floor(account.blocked_for_seconds)+' 秒':'')+
-                        (account.last_success_at?'，账户最近成功 '+date(account.last_success_at):'，尚无有效账户快照')+
-                        (account.reading?'，正在重试':Number.isFinite(account.retry_in_seconds)?'，'+Math.ceil(account.retry_in_seconds)+' 秒后重试':'');
+                        (account.last_success_at?'，账户最近成功 '+date(account.last_success_at):'，尚无有效账户快照');
                 });
-                message=(execution.position_monitor.entry_pause_reason ||
-                    (pending?.symbol ? pending.symbol+' 账户核验受阻，后台重试中' : '持仓监控待核验，后台重试中'))+
-                    '；核验恢复后自动继续扫描。'+(affected.length>1?'受影响持仓：'+affected.join('、')+'。':'')+
-                    (recovery.length?'原因：'+recovery.join('；'):pending?.account_errors?.length?'原因：'+pending.account_errors.join('；'):'');
+                message=(recovery.length?recovery.join('；'):pending?.account_errors?.length?
+                    pending.account_errors.join('；'):execution.position_monitor.entry_pause_reason||
+                    '持仓账户快照缺失或过期，等待后台核验')+
+                    (affected.length?'。受影响持仓：'+affected.join('、'):'')+
+                    '；后台重试中，核验恢复后自动继续扫描。';
             }
         } else if (execution?.running && execution?.managed_positions?.length && !execution?.stop_requested) {
             const checkedAfterEvent=execution.position_monitor?.positions?.length && !execution.position_monitor.heartbeat_stale &&

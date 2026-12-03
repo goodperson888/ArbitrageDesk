@@ -11,7 +11,7 @@ VENUE_NAMES = {'lighter': 'Lighter', 'lighter_rh': 'Lighter RH', 'arcus': 'Arcus
                'variational': 'Variational', 'standx': 'StandX'}
 EVENTS = ('planned', 'entry_requoted', 'entry_receipt', 'hedge_decision',
           'hedge_leg_skipped', 'accounting_pending', 'entry_rollback', 'blocked',
-          'stage_started', 'close_receipt', 'platform_order_observed')
+          'stage_started', 'close_receipt', 'platform_order_observed', 'close_batch_started')
 
 
 def number(value):
@@ -65,6 +65,7 @@ def explain(row, events, orders):
     plan = next((d for e, d in reversed(events) if e in ('planned', 'entry_requoted')), {})
     decision = next((d for e, d in reversed(events) if e == 'hedge_decision'), {})
     skipped = next((d for e, d in reversed(events) if e == 'hedge_leg_skipped'), {})
+    close_batch = next((d for e, d in events if e == 'close_batch_started'), {})
     cause = next((d.get('reason') for e, d in reversed(events)
                   if e in ('entry_rollback', 'hedge_leg_skipped', 'accounting_pending', 'blocked')
                   and d.get('reason')), None)
@@ -133,10 +134,18 @@ def explain(row, events, orders):
             lines.append(f'第{index + 1}腿平台回执：{evidence.get("status") or "未知"}；'
                          f'原始状态 {raw}；指令 {tif}')
             if evidence.get('status') in ('canceled', 'rejected'):
-                lines.append('平台取消/拒绝原因：' + (evidence.get('platform_reason') or
-                    ('未提供' if evidence.get('platform_reason_reported') is False else '旧记录未保存，无法确认平台是否提供')))
-            if observed_order:
-                lines.append('原始回执证据来源：平台只读补查（' + str(observed_order.get('_timestamp', '时间未知')) + '）')
+                if submitted is False:
+                    lines.append('本地拦截原因：' + (reason or '旧记录未保存具体原因'))
+                else:
+                    lines.append('平台取消/拒绝原因：' + (evidence.get('platform_reason') or
+                        ('未提供' if evidence.get('platform_reason_reported') is False else '旧记录未保存，无法确认平台是否提供')))
+        check_source = {'fresh': '读取账户', 'reused_close': '复用本次补平核验',
+                        'reused_entry': '复用本次配对核验'}.get(evidence.get('account_check_source'))
+        if check_source and number(evidence.get('account_check_ms')) is not None:
+            lines.append(f'第{index + 1}腿提交前检查：' + check_source + '，'
+                         + display(evidence['account_check_ms'], ' ms'))
+        if observed_order:
+            lines.append('原始回执证据来源：平台只读补查（' + str(observed_order.get('_timestamp', '时间未知')) + '）')
         recovered = {}
         for event_index, (event, detail) in enumerate(events):
             if (event == 'close_receipt' and detail.get('venue') == venue
@@ -205,6 +214,19 @@ def explain(row, events, orders):
                      '；按价格精度取整后可容许不利变动 ' + display(guard['remaining_limit_bps'], ' bps'))
     if order_evidence[1].get('quote_updated_at'):
         lines.append('第二腿所用行情时间：' + str(order_evidence[1]['quote_updated_at']))
+    quote_evidence = dict(entry=plan.get('quote_evidence') or {}, hedge=decision.get('quote_evidence') or {})
+    for key, title in (('entry', '入场复核'), ('hedge', '第二腿复核')):
+        evidence = quote_evidence[key]
+        if not evidence:
+            continue
+        for slot in ('first', 'second'):
+            leg = evidence.get(slot) or {}
+            label = VENUE_NAMES.get(leg.get('venue'), leg.get('venue') or '未知平台')
+            lines.append(title + ' · ' + label + '：行情年龄 ' + display(leg.get('age_ms'), ' ms')
+                + '；接收年龄 ' + display(leg.get('received_age_ms'), ' ms')
+                + '；offset/nonce ' + display(leg.get('offset')) + '/' + display(leg.get('nonce')))
+        lines.append(title + '双边更新时间差 ' + display(evidence.get('updated_skew_ms'), ' ms')
+            + '；接收时间差 ' + display(evidence.get('received_skew_ms'), ' ms'))
     timings = {}
     decision_index = next((i for i in reversed(range(len(events))) if events[i][0] == 'hedge_decision'), -1)
     receipt_index = next((i for i in reversed(range(len(events))) if events[i][0] == 'entry_receipt'
@@ -243,13 +265,19 @@ def explain(row, events, orders):
         value = number(timing_source.get(key))
         if value is not None:
             lines.append(title + '：' + display(value, ' ms'))
+    for key, title in (('unwind_account_read_ms', '回补账户读取'),
+                       ('unwind_read_resume_ms', '回补读取完成→协调恢复'),
+                       ('unwind_preparation_ms', '回补准备→平仓意图落盘')):
+        if number(close_batch.get(key)) is not None:
+            lines.append(title + '：' + display(close_batch[key], ' ms'))
     if decision.get('decision') == 'hedge':
         lines.append('最后一次对冲评估允许提交；不能据此认定后续回补由价差恶化触发。')
     if legs[1]['status'] == 'canceled' and legs[1]['filled_size'] == 0:
         lines.append('分析：价格余量和耗时可用于排查 IOC 零成交；未记录撮合瞬间盘口，不能确定是价格变化还是深度不足。')
     lines.append('回补指撤销未成对敞口；决策报价和保护限价估算不等于最终结算盈亏。未知项表示缺少历史证据。')
     return dict(legs=legs, reason=cause, reason_code=category, observed_gross_bps=gross,
-                decision=decision.get('decision'), price_guard=guard, timings=timings, text='\n'.join(lines))
+                decision=decision.get('decision'), price_guard=guard, timings=timings,
+                quote_evidence=quote_evidence, text='\n'.join(lines))
 
 
 def attach_rollback_explanations(overview, data_dir):

@@ -25,6 +25,7 @@
     };
     state.refreshMs = validRefreshMs(savedPrefs.refreshMs);
     state.historyWindow = [86400, 604800, 2592000, 7776000].includes(Number(savedPrefs.historyWindow)) ? Number(savedPrefs.historyWindow) : 86400;
+    state.drawerHistoryWindow = [300,900,3600,21600,86400,604800,2592000,7776000].includes(Number(savedPrefs.drawerHistoryWindow)) ? Number(savedPrefs.drawerHistoryWindow) : state.historyWindow;
     state.reversionWindow = [86400, 259200, 604800, 2592000, 7776000].includes(Number(savedPrefs.reversionWindow)) ? Number(savedPrefs.reversionWindow) : 604800;
     state.reversionMinCount = Number(savedPrefs.reversionMinCount) >= 0 ? Number(savedPrefs.reversionMinCount) : 0;
     state.reversionMinDeviationBps = Number(savedPrefs.reversionMinDeviationBps) >= 0 ? Number(savedPrefs.reversionMinDeviationBps) : 0;
@@ -45,6 +46,7 @@
                 symbolMode: state.symbolMode,
                 refreshMs: state.refreshMs,
                 historyWindow: state.historyWindow,
+                drawerHistoryWindow: state.drawerHistoryWindow,
                 spreadMinBps: state.spreadMinBps,
                 spreadMaxBps: state.spreadMaxBps,
                 reversionWindow: state.reversionWindow,
@@ -1257,6 +1259,45 @@
     function openHistoryDrawer(position) { openDrawer(executionHistoryRow(position)); }
     window.openOpportunityHistoryDrawer = openHistoryDrawer;
     window.updateOpportunityHistoryPositions = positions => drawerHistoryUpdate?.(positions);
+    function entrySnapshotMetrics(position) {
+        const number = Number.isFinite, target = position.entry_target || {};
+        const firstSize=position.entry_size_variational, secondSize=position.entry_size_lighter;
+        const first=position.entry_price_variational, second=position.entry_price_lighter;
+        const matched=[firstSize,secondSize,first,second].every(number)&&firstSize>0&&secondSize>0&&
+            Math.abs(firstSize-secondSize)<=1e-8*Math.max(firstSize,secondSize)&&first>0&&second>0;
+        const profit=matched&&number(position.target_entry_net_bps)
+            ? position.target_entry_net_bps*Math.max(first,second)*Math.min(firstSize,secondSize)/10000 : null;
+        const center=number(target.center_bps)?target.center_bps:target.channel?.center_bps;
+        const stamp=target.frozen_at||position.open_time;
+        return [
+            ['开仓成交价（'+venueShort(position.variational_venue)+' / '+venueShort(position.lighter_venue)+'）',
+                [first,second].map(v=>number(v)?v.toLocaleString('en-US',{maximumFractionDigits:8}):'未保存').join(' / ')],
+            ['入场预计整轮净价差',number(position.target_entry_net_bps)?spreadText(position.target_entry_net_bps):'旧记录未保存'],
+            ['入场预计回归净收益',number(profit)?profit.toFixed(6)+' U':'旧记录未保存或数量未成对'],
+            ['入场开仓手续费',number(position.entry_fees_usdc)?position.entry_fees_usdc.toFixed(6)+' U'+(position.pending_fee_venues?.length?'（已知部分）':''):'未核齐'],
+            ...(number(center)?[['入场冻结中心',spreadText(center)]]:[]),
+            [target.frozen_at?'入场测算时间':'开仓记录时间',stamp?new Date(/(Z|[+-]\d\d:\d\d)$/.test(stamp)?stamp:stamp+'+08:00')
+                .toLocaleString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'}):'旧记录未保存']
+        ];
+    }
+    function entrySnapshotDetail(position) {
+        const projection=position.entry_target_projection;
+        const first=position.entry_size_variational, second=position.entry_size_lighter;
+        const parts=['以下为入场时保存的测算，包含当时预计平仓成本；不代表当前平仓收益或最终实收。'];
+        if(projection){
+            const value=key=>Number.isFinite(projection[key])?projection[key].toFixed(8):'未保存';
+            parts.push('预计平仓买入价 '+value('close_buy_price')+'；预计平仓卖出价 '+value('close_sell_price')+'。');
+            parts.push('每单位预计平仓手续费 '+value('close_fees_per_unit')+'；每单位资金费预算 '+value('funding_cost_per_unit')+'。');
+            if(Number.isFinite(first)&&Number.isFinite(second)&&first>0&&second>0&&Math.abs(first-second)<=1e-8*Math.max(first,second)&&
+                Number.isFinite(projection.exit_credit_per_unit)&&Number.isFinite(position.entry_fees_usdc)){
+                const long=position.variational_side==='buy'||position.variational_side==='long';
+                const gross=(long?position.entry_price_lighter-position.entry_price_variational:position.entry_price_variational-position.entry_price_lighter)*first;
+                if(Number.isFinite(gross))parts.push('入场预计净收益 = 入场价差金额 '+gross.toFixed(8)+' + 预计平仓净贡献 '
+                    +(first*projection.exit_credit_per_unit).toFixed(8)+' − 开仓费 '+position.entry_fees_usdc.toFixed(8)+' USDC。');
+            }
+        }else parts.push('旧记录未保存完整成本拆分；不使用当前报价倒推历史预算。');
+        return parts.join('\n');
+    }
     function openDrawer(row) {
         if (!row.history_position) row = refreshReversionEstimate(row);
         const drawer = $('opportunity-drawer'), title = $('opportunity-drawer-title'), body = $('opportunity-drawer-body');
@@ -1309,6 +1350,7 @@
                 ['已核验资金费', Number(history.known_funding_usdc).toFixed(6)+' U'],
                 ['核账说明', history.provisional_accounting_note||history.accounting_note||'费用与资金费已完整核算']
             ] : []),
+            ...(history ? entrySnapshotMetrics(history) : [
             ['买入 Ask', row.buy_price == null ? '--' : Number(row.buy_price).toLocaleString('en-US', { maximumFractionDigits: 8 })],
             ['卖出 Bid', row.sell_price == null ? '--' : Number(row.sell_price).toLocaleString('en-US', { maximumFractionDigits: 8 })],
             ['毛价差', bpsPercent(executionGross(row))],
@@ -1319,9 +1361,9 @@
             ['首档容量估算（两腿等额）', amountU(row.max_notional_usdc)],
             ['磨损', wearDetail(row)],
             ['买入报价', freshness.describe(row).buyLabel],
-            ['卖出报价', freshness.describe(row).sellLabel]
+            ['卖出报价', freshness.describe(row).sellLabel]])
         ];
-        metrics.forEach(([label, value]) => { const item = document.createElement('div'); item.innerHTML = '<span>' + label + '</span><b></b>'; const valueNode = item.querySelector('b'); valueNode.textContent = value; if (label === '整轮净价差') valueNode.title = reversionEstimateDetail(row); metricNodes.set(label, valueNode); grid.appendChild(item); });
+        metrics.forEach(([label, value]) => { const item = document.createElement('div'); item.innerHTML = '<span>' + label + '</span><b></b>'; const valueNode = item.querySelector('b'); valueNode.textContent = value; if (label === '整轮净价差') valueNode.title = reversionEstimateDetail(row); if(history&&label.startsWith('入场预计'))valueNode.title=entrySnapshotDetail(history); if (history && ['净盈亏', '浮动盈亏（估算）'].includes(label)) valueNode.title = globalThis.positionPnlTooltip?.(history, history.provisional_accounting_note || history.accounting_note || history.mark_note || '') || ''; if (history && label === '已核验资金费') valueNode.title = globalThis.positionFundingBreakdown?.(history) || ''; metricNodes.set(label, valueNode); grid.appendChild(item); });
         body.appendChild(grid);
         if (history) {
             const strategyButton = document.createElement('button');
@@ -1359,11 +1401,15 @@
                 if (!current) return;
                 if ((current.status === 'closed') !== Boolean(historyClosed)) { openHistoryDrawer(current); return; }
                 if (historyClosed) {
-                    const fields=['provisional_pnl_usdc','provisional_fees_usdc','provisional_accounting_note','fee_estimates','realized_pnl_usdc','accounting_subtotal_usdc','accounting_pending','close_spread_bps','close_price_variational','close_price_lighter','accounting_note','rollback_explanation','close_diagnostics'];
+                    const fields=['provisional_pnl_usdc','provisional_fees_usdc','provisional_accounting_note','fee_estimates','realized_pnl_usdc','accounting_subtotal_usdc','accounting_pending','close_spread_bps','close_price_variational','close_price_lighter','accounting_note','rollback_explanation','close_diagnostics','pnl_by_venue','entry_target_projection','target_entry_net_bps'];
                     if(fields.some(key=>JSON.stringify(current[key])!==JSON.stringify(history[key])))openHistoryDrawer(current);
                     return;
                 }
                 chartPosition = current;
+                for(const [label,value] of entrySnapshotMetrics(current)){
+                    const node=metricNodes.get(label);if(node){node.textContent=value;if(label.startsWith('入场预计'))node.title=entrySnapshotDetail(current);}
+                }
+                returnDetail.textContent=entrySnapshotDetail(current);
                 const reason = current.mark_error || '行情待更新';
                 closeDiagnostic.textContent = current.close_diagnostics?.text || '尚无已记录的平仓评估。';
                 const last = current.last_estimate;
@@ -1373,6 +1419,7 @@
                 metricNodes.get('平仓净收益估算').title = exitMetrics(current).detail;
                 metricNodes.get('平仓判断').textContent = exitMetrics(current).state;
                 metricNodes.get('浮动盈亏（估算）').textContent = Number.isFinite(current.unrealized_pnl_usdc) ? current.unrealized_pnl_usdc.toFixed(4) + ' U' : Number.isFinite(last?.unrealized_pnl_usdc)?'上次 '+last.unrealized_pnl_usdc.toFixed(4)+' U · 已失效':(current.pnl_error || reason);
+                metricNodes.get('浮动盈亏（估算）').title = globalThis.positionPnlTooltip?.(current, current.mark_note || '') || '';
                 metricNodes.get('浮动盈亏（估算）').className = !Number.isFinite(current.unrealized_pnl_usdc)&&last?'history-estimate-stale':'';
                 metricNodes.get('持仓数量（两腿）').textContent = current.variational_size + ' / ' + current.lighter_size;
                 metricNodes.get('执行状态').textContent = current.partially_closed ? '部分已平仓 · 待核对' : current.status === 'reconcile_required' ? '待核对 · 持仓复核受阻' : openMonitorStatus(current);
@@ -1385,10 +1432,10 @@
         wear.className = 'chart-note drawer-wear';
         wear.textContent = '磨损明细：' + wearDetail(row) + '。首档容量估算：' + amountU(row.max_notional_usdc) + '（执行时按数量与深度复核）' + (row.depth_reason ? '。' + row.depth_reason : '');
         const returnDetail = document.createElement('p'); returnDetail.className = 'chart-note drawer-wear drawer-return-detail';
-        returnDetail.textContent = reversionEstimateDetail(row);
+        returnDetail.textContent = history ? entrySnapshotDetail(history) : reversionEstimateDetail(row);
         const calculation = document.createElement('details'); calculation.className = 'desk-disclosure drawer-calculation';
-        const calculationTitle = document.createElement('summary'); calculationTitle.textContent = '收益与成本明细';
-        calculation.appendChild(calculationTitle); calculation.appendChild(returnDetail); calculation.appendChild(wear); body.appendChild(calculation);
+        const calculationTitle = document.createElement('summary'); calculationTitle.textContent = history?'入场测算明细':'收益与成本明细';
+        calculation.appendChild(calculationTitle); calculation.appendChild(returnDetail); if(!history)calculation.appendChild(wear); body.appendChild(calculation);
         if (history && !historyClosed) calculation.appendChild(valuationNote);
         const reversion = document.createElement('p');
         reversion.className = 'chart-note drawer-wear';
@@ -1400,6 +1447,16 @@
         const qualityContainer=document.createElement('details');qualityContainer.className='desk-disclosure drawer-quality';
         const qualityTitle=document.createElement('summary');qualityTitle.textContent='回归质量（仅统计）';qualityContainer.appendChild(qualityTitle);
         const qualityRoot=document.createElement('div');qualityRoot.setAttribute('aria-live','polite');qualityContainer.appendChild(qualityRoot);body.appendChild(qualityContainer);
+        const rangeUI=window.HistoryRangeUI;
+        const rangeControls=document.createElement('div');rangeControls.className='drawer-history-controls';
+        const rangeLabel=document.createElement('label');rangeLabel.textContent='图表显示范围';
+        const rangeSelect=document.createElement('select');rangeSelect.setAttribute('aria-label','详情图表显示范围');
+        for(const [value,label] of (rangeUI?.ranges||[[86400,'近 24 小时'],[604800,'近 7 天'],[2592000,'近 30 天'],[7776000,'近 90 天']])){
+            const option=document.createElement('option');option.value=String(value);option.textContent=label;rangeSelect.appendChild(option);
+        }
+        rangeSelect.value=String(state.drawerHistoryWindow);rangeLabel.appendChild(rangeSelect);rangeControls.appendChild(rangeLabel);body.appendChild(rangeControls);
+        if(rangeUI)rangeControls.appendChild(rangeUI.help());
+        const availability=document.createElement('p');availability.className='chart-note history-availability';availability.setAttribute('role','status');body.appendChild(availability);
         const reversionChart = document.createElement('div');
         reversionChart.className = 'drawer-reversion-chart';
         reversionChart.textContent = '正在读取历史价差曲线…';
@@ -1414,6 +1471,12 @@
         reversionDetails.className = 'drawer-reversion-details';
         reversionContainer.appendChild(reversionDetails);
         const requestId = ++drawerRequestId;
+        let rangeVersion=0, availabilityData;
+        const paintAvailability=()=>rangeUI?.paint(availability,state.drawerHistoryWindow,availabilityData);
+        paintAvailability();
+        rangeUI?.load(row.canonical_symbol||'',{pair:channelSpec.axis.join('->')}).then(data=>{
+            if(requestId!==drawerRequestId)return;availabilityData=data;paintAvailability();
+        });
         let quoteRevision = 0, lastStreamQuoteAt = 0, drawerQuoteRow = row;
         let liveHistory = [], liveReverseHistory = [], liveStats = history || channelSpec.enabled ? {} : null, liveReference = [], lastHistoryRefreshAt = Date.now(), lastChartPaintAt = 0;
         let liveChannel = drawerChannelState(row, channelSpec);
@@ -1430,10 +1493,10 @@
         const reversionUrl = API + '/reversion-stats?symbol=' + encodeURIComponent(row.canonical_symbol || '') +
               '&pair=' + encodeURIComponent((channelSpec.canonical && !channelSpec.enabled ? channelSpec.axis : [row.buy_venue,row.sell_venue]).join('->')) +
               '&seconds=' + encodeURIComponent(state.reversionWindow) + '&band_bps=2&min_deviation_bps=' + encodeURIComponent(state.reversionMinDeviationBps) + '&target_mode=' + encodeURIComponent(state.reversionTargetMode);
-        const historyUrl = API + '/history?symbol=' + encodeURIComponent(row.canonical_symbol || '') +
-              '&pair=' + encodeURIComponent(channelSpec.axis.join('->')) + '&seconds=' + encodeURIComponent(state.historyWindow);
-        const reverseHistoryUrl = API + '/history?symbol=' + encodeURIComponent(row.canonical_symbol || '') +
-              '&pair=' + encodeURIComponent([...channelSpec.axis].reverse().join('->')) + '&seconds=' + encodeURIComponent(state.historyWindow);
+        const historyUrl = () => API + '/history?symbol=' + encodeURIComponent(row.canonical_symbol || '') +
+              '&pair=' + encodeURIComponent(channelSpec.axis.join('->')) + '&seconds=' + encodeURIComponent(state.drawerHistoryWindow);
+        const reverseHistoryUrl = () => API + '/history?symbol=' + encodeURIComponent(row.canonical_symbol || '') +
+              '&pair=' + encodeURIComponent([...channelSpec.axis].reverse().join('->')) + '&seconds=' + encodeURIComponent(state.drawerHistoryWindow);
         const referenceUrl = API + '/reference-history?symbol=' + encodeURIComponent(row.canonical_symbol || '') +
               '&buy_venue=' + encodeURIComponent(channelSpec.axis[0]) + '&sell_venue=' + encodeURIComponent(channelSpec.axis[1]) +
               '&seconds=604800&interval_seconds=300';
@@ -1443,14 +1506,27 @@
             if(!channelSpec.canonical||!chartLineVisible('reverse')||reverseBusy||requestId!==drawerRequestId||
                 reverseLoadedAt!==null&&Date.now()-reverseLoadedAt<30000)return;
             reverseBusy=true;
+            const version=rangeVersion;
             try {
-                const observations=await fetchJson(reverseHistoryUrl);
-                if(requestId!==drawerRequestId)return;
+                const observations=await fetchJson(reverseHistoryUrl());
+                if(requestId!==drawerRequestId||version!==rangeVersion)return;
                 liveReverseHistory=Array.isArray(observations)?observations:[];
                 paintChart();
             } catch(_) { /* Optional reverse history never blocks the main chart or execution. */ }
-            finally {reverseBusy=false;reverseLoadedAt=Date.now();}
+            finally {reverseBusy=false;reverseLoadedAt=version===rangeVersion?Date.now():null;}
         };
+        rangeSelect.addEventListener('change',async()=>{
+            const seconds=Number(rangeSelect.value);
+            if(![300,900,3600,21600,86400,604800,2592000,7776000].includes(seconds))return;
+            state.drawerHistoryWindow=seconds;savePrefs();paintAvailability();
+            const version=++rangeVersion;liveHistory=[];liveReverseHistory=[];reverseLoadedAt=null;
+            lastHistoryRefreshAt=Date.now();paintChart();refreshReverseHistory();
+            try{
+                const observations=await fetchJson(historyUrl());
+                if(requestId!==drawerRequestId||version!==rangeVersion)return;
+                liveHistory=observations;paintChart();
+            }catch(_){if(requestId===drawerRequestId&&version===rangeVersion)availability.textContent+=' · 曲线读取失败，请重选范围重试';}
+        });
         let qualityBusy=false,qualityLoadedAt=0,qualityLoading=true;
         const qualityUrl=API+'/reversion-quality?symbol='+encodeURIComponent(row.canonical_symbol||'')+
             '&pair='+encodeURIComponent(channelSpec.axis.join('->'))+'&seconds='+encodeURIComponent(state.reversionWindow)+
@@ -1468,10 +1544,11 @@
             finally {qualityBusy=false;qualityLoadedAt=Date.now();}
         };
         qualityContainer.addEventListener('toggle',()=>{if(qualityContainer.open)refreshQuality();});
-        Promise.all([fetchJson(reversionUrl), fetchJson(historyUrl), fetchJson(referenceUrl).catch(() => ({points: []}))])
+        const initialRangeVersion=rangeVersion;
+        Promise.all([fetchJson(reversionUrl), fetchJson(historyUrl()), fetchJson(referenceUrl).catch(() => ({points: []}))])
             .then(([stats, observations, reference]) => {
                 if (requestId !== drawerRequestId) return;
-                liveHistory = observations;
+                if(initialRangeVersion===rangeVersion)liveHistory = observations;
                 liveStats = stats;
                 liveReference = Array.isArray(reference?.points) ? reference.points : [];
                 lastHistoryRefreshAt = Date.now();
@@ -1540,7 +1617,9 @@
                             reason:'独立报价已更新，等待机会列表同轮整轮估算'}}); paintChart(); }
                 }
                 if (requestId === drawerRequestId && liveStats && Date.now() - lastHistoryRefreshAt >= 30000) {
-                    const [statsResponse, historyResponse, referenceResponse] = await Promise.all([fetch(reversionUrl, { cache: 'no-store' }), fetch(historyUrl, { cache: 'no-store' }), fetch(referenceUrl, { cache: 'no-store' })]);
+                    const version=rangeVersion;
+                    const [statsResponse, historyResponse, referenceResponse] = await Promise.all([fetch(reversionUrl, { cache: 'no-store' }), fetch(historyUrl(), { cache: 'no-store' }), fetch(referenceUrl, { cache: 'no-store' })]);
+                    if(requestId!==drawerRequestId||version!==rangeVersion)return;
                     if (statsResponse.ok && historyResponse.ok) {
                         liveStats = await statsResponse.json();
                         liveHistory = await historyResponse.json();
@@ -1569,10 +1648,12 @@
                 '首档容量估算（两腿等额）':amountU(current.max_notional_usdc), '磨损':wearDetail(current),
                 '买入报价':freshness.describe(current).buyLabel, '卖出报价':freshness.describe(current).sellLabel
             };
-            Object.entries(values).forEach(([label, value]) => { metricNodes.get(label).textContent = value; });
-            metricNodes.get('整轮净价差').title = reversionEstimateDetail(current);
-            returnDetail.textContent = reversionEstimateDetail(current);
-            wear.textContent = '磨损明细：' + wearDetail(current) + '。首档容量估算：' + amountU(current.max_notional_usdc) + '（数量、最低开仓限制和实际深度仍需核验）';
+            Object.entries(values).forEach(([label, value]) => {const node=metricNodes.get(label);if(node)node.textContent=value;});
+            if(!history){
+                metricNodes.get('整轮净价差').title = reversionEstimateDetail(current);
+                returnDetail.textContent = reversionEstimateDetail(current);
+                wear.textContent = '磨损明细：' + wearDetail(current) + '。首档容量估算：' + amountU(current.max_notional_usdc) + '（数量、最低开仓限制和实际深度仍需核验）';
+            }
             if (!history) {
                 status.textContent = current.direction_filter_reason || p.reason || '等待同轮整轮收益估算；不能单凭毛价差判断入场';
                 status.className = 'drawer-status ' + (p.meets_floor && !current.direction_filter_reason ? 'positive' : 'warn');
@@ -1599,9 +1680,9 @@
         paintChart();
         refreshCurrentSpread();
         drawerLiveTimer = setInterval(refreshCurrentSpread, 5000);
-        const checks = document.createElement('ul'); checks.className = 'drawer-checks';
+        if(!history){const checks = document.createElement('ul'); checks.className = 'drawer-checks';
         ['买卖点差已包含在毛价差中，不重复计入磨损', '入场合计只含双腿开仓手续费和滑点，资金费与平仓成本另算', '两边报价必须在提交前重新获取', '手续费未知时不按零费用放行', '滑点或盘口深度过期会阻止执行', '成交回执未知时停止，不重复提交'].forEach(text => { const li = document.createElement('li'); li.textContent = text; checks.appendChild(li); });
-        body.appendChild(checks);
+        body.appendChild(checks);}
         drawer.classList.add('is-open'); drawer.setAttribute('aria-hidden', 'false');
     }
     function closeDrawer() { drawerHistoryUpdate = null; drawerQuoteUpdate = null; ++drawerRequestId; const drawer = $('opportunity-drawer'); if (drawerLiveTimer) { clearInterval(drawerLiveTimer); drawerLiveTimer = null; } disposeReversionChart(); if (drawer) { drawer.classList.remove('is-open'); drawer.setAttribute('aria-hidden', 'true'); } }

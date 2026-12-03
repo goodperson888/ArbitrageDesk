@@ -31,7 +31,34 @@ const closeActionPositions=[];
 const closeActionCells=[];
 const context = vm.createContext({window:{},appendManualCloseAction:(position,cell)=>{closeActionPositions.push(position.id);closeActionCells.push(cell);},updateOpportunityHistoryPositions:rows=>drawerUpdates.push(rows),document:{getElementById:()=>root,addEventListener(){},
     createElement:tag=>new Element(tag)},fetch:async path=>{requested=path;if(deferredFetch)return deferredFetch;return {ok:true,json:async()=>report};},console,Date});
+vm.runInContext(fs.readFileSync('src/web/static/js/pnl_breakdown.js','utf8'),context);
 vm.runInContext(fs.readFileSync('src/web/static/js/app.js','utf8'),context);
+// Date drafts stay outside the refreshed table; invalid drafts cannot change
+// the active period or start another history read.
+{
+    const ids=['history-date-range','history-custom-dates','history-date-feedback','history-start-date','history-end-date','history-date-apply'];
+    const controls=new Map(ids.map(id=>[id,new Element('input')]));
+    const dateContext=vm.createContext({window:{},document:{getElementById:id=>controls.get(id),addEventListener(){}},Date,console});
+    vm.runInContext(fs.readFileSync('src/web/static/js/app.js','utf8'),dateContext);
+    vm.runInContext('let dateLoads=0;loadExecutionHistory=()=>{dateLoads++;};initHistoryDates();',dateContext);
+    controls.get('history-date-range').value='custom';
+    controls.get('history-date-range').listeners.change();
+    assert.equal(vm.runInContext('dateLoads',dateContext),0,'selecting custom dates waits for Apply');
+    controls.get('history-start-date').value='2026-11-24';controls.get('history-end-date').value='2026-11-23';
+    controls.get('history-date-apply').listeners.click();
+    assert.equal(vm.runInContext('dateLoads',dateContext),0);
+    assert.equal(vm.runInContext('executionHistoryDateRange',dateContext),'all');
+    assert.match(controls.get('history-date-feedback').textContent,/开始日期不能晚于结束日期/);
+    controls.get('history-start-date').value='2026-11-22';
+    let prevented=false;controls.get('history-start-date').listeners.keydown({key:'Enter',preventDefault(){prevented=true;}});
+    assert.equal(prevented,true);assert.equal(vm.runInContext('dateLoads',dateContext),1);
+    assert.equal(vm.runInContext('executionHistoryDateRange',dateContext),'custom');
+    assert.equal(vm.runInContext('executionHistoryStartDate',dateContext),'2026-11-22');
+    controls.get('history-date-range').value='today';controls.get('history-date-range').listeners.change();
+    assert.equal(controls.get('history-custom-dates').hidden,true);
+    assert.equal(vm.runInContext('dateLoads',dateContext),2);
+    assert.equal(vm.runInContext('executionHistoryStartDate',dateContext),'');
+}
 (async()=>{
     await vm.runInContext('loadExecutionHistory()',context);
     assert.deepEqual(closeActionPositions,['open'],'only unclosed groups get the double-close action');
@@ -45,8 +72,10 @@ vm.runInContext(fs.readFileSync('src/web/static/js/app.js','utf8'),context);
     assert.equal(closeActionCells[0].textContent,'','open action cell has no empty-value placeholder beside its button');
     assert.ok(!closeActionCells.includes(initialOrderRows[0].children[0]),'position status stays separate from actions');
     assert.ok(initialOrderRows.slice(1).every(row=>row.children[12].textContent==='—'),'closed orders have no double-close action');
+    assert.match(initialOrderRows[0].children[11].title,/预计下次资金费：待获取/);
+    assert.match(initialOrderRows[1].children[11].title,/已结算资金费净额：待获取/);
 
-    assert.equal(requested,'/api/execution-history?event_page_size=200');
+    assert.equal(requested,'/api/execution-history?event_page_size=200&event_totals=0');
     assert.match(root.text,/全部平台组合/);
     assert.match(root.text,/卖出 Lighter ↔ 买入 Arcus/);
     assert.match(root.text,/卖出 Lighter ↔ 买入 Lighter RH/);
@@ -69,6 +98,7 @@ vm.runInContext(fs.readFileSync('src/web/static/js/app.js','utf8'),context);
     assert.match(root.text,/待核账 0 组/);
     const provisionalCell=root.find('td').find(cell=>cell.textContent==='暂计 +0.0386 USDC');
     assert.match(provisionalCell.title,/12\.197164 × 0 bps/);
+    assert.match(provisionalCell.title,/手续费合计：[\s\S]*（含暂计）[\s\S]*资金费净额/);
     delete report.closed_positions[0].provisional_pnl_usdc;
     delete report.closed_positions[0].provisional_fees_usdc;
     delete report.closed_positions[0].provisional_accounting_note;
@@ -206,6 +236,24 @@ vm.runInContext(fs.readFileSync('src/web/static/js/app.js','utf8'),context);
     assert.ok(orderRows().every(row=>!row.text.includes('PIN-')));
     report.open_positions=originalOpen;report.closed_positions=originalClosed;
     await vm.runInContext('executionHistoryPage=1;loadExecutionHistory()',context);
+    report.period={mode:'custom',start_date:'2026-11-01',end_date:'2026-11-23',timezone:'Asia/Shanghai'};
+    report.period_summary={closed_count:45,open_count:1,net_pnl_usdc:-2,known_net_pnl_usdc:-2,
+        total_profit_usdc:3,total_loss_usdc:-5,unrealized_pnl_usdc:10,pending_count:0,complete:true,
+        by_venue:[{venue:'arcus',order_count:45,gross_price_pnl_usdc:-1,fees_usdc:2,funding_usdc:1,net_pnl_usdc:-2}]};
+    await vm.runInContext("executionHistoryDateRange='custom';executionHistoryStartDate='2026-11-01';executionHistoryEndDate='2026-11-23';loadExecutionHistory()",context);
+    assert.match(requested,/date_range=custom&start_date=2026-11-01&end_date=2026-11-23/);
+    assert.match(root.text,/期间净盈亏 -2\.0000 USDC/);
+    assert.match(root.text,/期间已平仓 45/,'summary covers the entire period, not the current page');
+    assert.match(root.text,/未平仓不受日期限制/);
+    const netSummary=root.find('div').find(item=>item.tabIndex===0&&item.title?.includes('净盈亏 ='));
+    assert.match(netSummary.title,/Arcus.*成交盈亏 -1\.000000.*手续费 \+2\.000000.*资金费 \+1\.000000.*净盈亏 -2\.000000/);
+    assert.ok(root.find('summary').some(item=>item.textContent==='各平台收支'),'breakdown is also accessible by clicking, not hover alone');
+    report.period_summary.net_pnl_usdc=null;report.period_summary.complete=false;report.period_summary.pending_count=2;
+    await vm.runInContext('loadExecutionHistory()',context);
+    assert.match(root.text,/已知净盈亏 -2\.0000 USDC/);
+    assert.match(root.text,/2 笔账务未齐，未计入已知合计/);
+    delete report.period;delete report.period_summary;
+    await vm.runInContext("executionHistoryDateRange='all';executionHistoryStartDate='';executionHistoryEndDate='';loadExecutionHistory()",context);
     let release;
     deferredFetch=new Promise(resolve=>{release=resolve;});
     const pending=vm.runInContext('loadExecutionHistory()',context);
@@ -219,5 +267,14 @@ vm.runInContext(fs.readFileSync('src/web/static/js/app.js','utf8'),context);
     await new Promise(resolve=>setImmediate(resolve));
     assert.match(requested,/venues=lighter%2Clighter_rh/);
     assert.equal(drawerUpdates.length,before+1,'old selection response is discarded; only queued fresh response is rendered');
+    let releaseDate;
+    deferredFetch=new Promise(resolve=>{releaseDate=resolve;});
+    const oldDateRequest=vm.runInContext('loadExecutionHistory()',context);
+    const beforeDate=drawerUpdates.length;
+    vm.runInContext("executionHistoryDateRange='today'",context);
+    deferredFetch=null;releaseDate({ok:true,json:async()=>report});
+    await oldDateRequest;await new Promise(resolve=>setImmediate(resolve));
+    assert.match(requested,/date_range=today/);
+    assert.equal(drawerUpdates.length,beforeDate+1,'a response for an old date range cannot overwrite the new range');
     console.log('Execution history scope, mixed venue labels, accounting and standalone fills: PASS');
 })().catch(error=>{console.error(error);process.exitCode=1;});

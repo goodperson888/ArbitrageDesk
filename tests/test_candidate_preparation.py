@@ -39,13 +39,16 @@ class CandidateSchedulingTests(unittest.TestCase):
 
     def test_parallel_reads_choose_best_completed_return_and_submit_once_on_coordinator(self):
         lock = threading.Lock()
+        entered, release = threading.Barrier(3), threading.Event()
         active, peak = [0], [0]
         base = self.s.prepare_entry_candidate
         def prepare(op):
             with lock:
                 active[0] += 1
                 peak[0] = max(peak[0], active[0])
-            time.sleep(.015)
+            entered.wait(2)
+            if op.symbol != 'B':
+                release.wait(2)
             try:
                 return base(op)
             finally:
@@ -55,11 +58,14 @@ class CandidateSchedulingTests(unittest.TestCase):
         def execute(item):
             self.assertEqual(threading.get_ident(), coordinator)
             self.executed.append(item['opportunity'].symbol)
+            release.set()
             return True
         self.s.execute_prepared_candidate = execute
         self.worker._candidate_opportunities = Mock(return_value=[opportunity('A',1),opportunity('B',3),opportunity('C',2)])
         with self.worker._discovery_session():
             self.assertTrue(self.worker._attempt_candidates()[0])
+            for future, _ in self.worker._preparation_pending.values():
+                future.result(timeout=2)
         self.assertEqual(self.executed, ['B'])
         self.assertEqual(peak[0], 3)
         self.assertCountEqual(self.calls, ['A','B','C'])

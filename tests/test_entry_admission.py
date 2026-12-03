@@ -61,6 +61,8 @@ class AdmissionSchedulingTests(unittest.TestCase):
                 release.set()
                 self.worker._preparation_pending['A'][0].result(timeout=1)
                 self.worker._collect_prepared(candidates, {'C'})
+                if 'B' in self.worker._preparation_pending:
+                    self.worker._preparation_pending['B'][0].result(timeout=1)
                 self.assertIn('B', self.calls)
         finally:
             release.set()

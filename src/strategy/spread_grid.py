@@ -7,6 +7,7 @@ from datetime import datetime
 from src.execution.grid_policy import GridPolicy, layer_funding
 from src.execution.orders import fresh_quote
 from src.execution.exit_limits import allocate_close_movement
+from src.execution.position_monitor import PositionReadUnavailable
 from src.common.market_data import utc_now
 from src.strategy.position_routes import for_position
 
@@ -118,17 +119,31 @@ class SpreadGridMixin:
     def _allocate_layer_funding(self, settlement, position, leg):
         return layer_funding(settlement, position, self.positions, leg)
 
-    def _grid_exit_estimate(self, position):
-        return self._executable_exit_estimate(position)
+    def _grid_monitor_exit_estimate(self, position):
+        return self._grid_exit_estimate(position, record_stages=False)
 
     @for_position
-    def _executable_exit_estimate(self, position, funding_by_leg=None, *, record_stages=True):
+    def _grid_exit_estimate(self, position, *, record_stages=True):
+        try:
+            funding = self._single_exit_funding(position, allow_refresh=(
+                not record_stages or self.position_monitor is None))
+        except PositionReadUnavailable:
+            if not record_stages:
+                raise
+            return None
+        return self._executable_exit_estimate(position, funding_by_leg=funding,
+                                              record_stages=record_stages)
+
+    @for_position
+    def _executable_exit_estimate(self, position, funding_by_leg=None, *, record_stages=True, quotes=None):
         """Executable quotes, closing fees/movement and settled layer funding."""
         quantities = (position.variational_size, position.lighter_size)
         if min(quantities) <= 0 or abs(quantities[0] - quantities[1]) > 1e-8:
             return None
-        quotes = (self._quotes(position.symbol, quantities[0]) if record_stages else
-                  self._quotes(position.symbol, quantities[0], record_stages=False))
+        memory_only = quotes is not None
+        if quotes is None:
+            quotes = (self._quotes(position.symbol, quantities[0]) if record_stages else
+                      self._quotes(position.symbol, quantities[0], record_stages=False))
         pnl, funding_total, closing_notional = -position.entry_fees_usdc, 0.0, 0.0
         reference_pnl, closing_fee, reference_fee = pnl, 0.0, 0.0
         legs = {}
@@ -142,7 +157,8 @@ class SpreadGridMixin:
             fee = float(quote['fee_bps'])
             movement = self.execution_movement_bps(position.symbol, position.grid_direction)
             if funding_by_leg is not None:
-                impacts = self._venue_slippage_bps(trader, position.symbol, qty, quote)
+                impacts = self._venue_slippage_bps(trader, position.symbol, qty, quote,
+                                                  **({'allow_read': False} if memory_only else {}))
                 impact = impacts[1 if is_long else 0]
             elif leg == 'lighter':
                 book = quote.get('sizing_book') or trader.get_sizing_book(position.symbol)
@@ -181,6 +197,7 @@ class SpreadGridMixin:
             elif getattr(trader, 'venue', None) != 'arcus':
                 return None
             funding_total += funding
+            legs[leg]['funding_usdc'] = funding
         original = {name: leg['bound'] for name, leg in legs.items()}
         allocate_close_movement(legs, self.slippage_tolerance)
         for name, leg in legs.items():

@@ -6,12 +6,14 @@ import os
 import tempfile
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future, wait
 
 import httpx
 
 from src.common.market_data import age_seconds, utc_now
 from src.execution.telemetry import safe_reason
+from src.execution.read_trace import ReadTrace, track_read
 
 
 class PositionReadUnavailable(ValueError):
@@ -29,6 +31,8 @@ class PositionMonitor:
                 self.venue_traders[trader.venue] = trader
         self.jobs, self.values, self.errors, self.next_read = {}, {}, {}, {}
         self.job_started, self.expired_jobs, self.read_failures = {}, {}, {}
+        self.read_traces = {}
+        self.recent_read_failures = deque(maxlen=32)
         self.error_since = {}
         self.generations, self.checks, self.positions = {}, {}, []
         self.exit_stream_reads = {}
@@ -86,15 +90,25 @@ class PositionMonitor:
                 sum(k[0] == kind for k in outstanding) >= limit):
             return
         future = Future()
+        venue = None
+        if kind in ('quote', 'account'):
+            try:
+                venue = self._symbol_traders(key[1])[key[2]].venue
+            except (KeyError, PositionReadUnavailable):
+                pass
+        trace = ReadTrace(kind, key[1], venue)
         # These threads perform GETs only and never mutate strategy/account
         # state. A slow GET cannot hold up stop or the monitor's main loop.
         def read():
             try:
-                future.set_result(reader())
+                with track_read(trace):
+                    value = reader()
+                future.set_result(value)
             except Exception as exc:
                 future.set_exception(exc)
         self.jobs[key] = (future, generation)
         self.job_started[key] = time.monotonic()
+        self.read_traces[future] = trace
         threading.Thread(target=read, daemon=True, name='position-' + kind).start()
         return True
 
@@ -110,6 +124,7 @@ class PositionMonitor:
                     self.expired_jobs[future] = key
                     self.errors[key] = ('持仓账户读取超时，等待后台重试' if key[0]=='account'
                                         else '持仓只读任务超时，等待后台重试')
+                    self._remember_read_failure(future, self.errors[key], timed_out=True)
                     self.error_since.setdefault(key, now)
                     self.next_read[key] = now+{'quote':.5,'account':5,'grid':1,'entry':5}[key[0]]
                 continue
@@ -155,6 +170,7 @@ class PositionMonitor:
                 self.error_since.pop(key, None)
             except Exception as exc:
                 self.errors[key] = safe_reason(exc)
+                self._remember_read_failure(future, self.errors[key])
                 self.error_since.setdefault(key, now)
                 failures = min(4, self.read_failures.get(key, 0)+1)
                 self.read_failures[key] = failures
@@ -169,6 +185,15 @@ class PositionMonitor:
                     delay = min(5, 2**(failures-1))
                 self.next_read[key] = time.monotonic()+max(
                     delay,float(getattr(exc,'retry_after_seconds',0)))
+        self.read_traces = {f: trace for f, trace in self.read_traces.items() if not f.done()}
+
+    def _remember_read_failure(self, future, reason, *, timed_out=False):
+        trace = self.read_traces.get(future)
+        if trace is not None:
+            # Fixed metadata and sanitized reason only; reuse the existing
+            # monitor publication, with no extra request or journal write.
+            self.recent_read_failures.append(dict(trace.snapshot(), failed_at=utc_now(),
+                                                  error=reason, timed_out=timed_out))
 
     @staticmethod
     def _validate_quote(value):
@@ -219,6 +244,20 @@ class PositionMonitor:
             if self._readable(p):
                 groups.setdefault(p.symbol, []).append(p)
         self.generations = {s: self._generation(rows) for s, rows in groups.items()}
+        # Prefetch all routes together so one Lighter account can combine
+        # multiple held markets. This schedules background reads only.
+        funding_reads = getattr(self.strategy, '_exit_funding_reads', None)
+        if funding_reads is not None:
+            from src.execution.funding_cache import funding_entry
+            entries = []
+            for group in groups.values():
+                for position in group:
+                    try:
+                        entries.extend(funding_entry(trader, position, leg)
+                            for leg, trader in self._position_traders(position).items())
+                    except PositionReadUnavailable:
+                        continue
+            funding_reads.request(entries)
         self._collect()
         now = time.monotonic()
         items = list(groups.items())
@@ -273,7 +312,7 @@ class PositionMonitor:
                     (previous is None or now - previous[0] >= .15 and previous[1] != (generation, revision)))
                 if now >= self.next_read.get(key, 0) or stream_changed:
                     frozen = copy.deepcopy(p)
-                    reader = (self.strategy._grid_exit_estimate if p.grid_cycle_id
+                    reader = (self.strategy._grid_monitor_exit_estimate if p.grid_cycle_id
                               else self.strategy._single_monitor_exit_estimate)
                     if self._submit(key, generation, lambda position=frozen, read=reader: read(position)):
                         self.exit_stream_reads[key] = (now, (generation, revision))
@@ -384,7 +423,17 @@ class PositionMonitor:
             try:
                 self.accounts(p.symbol)
             except PositionReadUnavailable:
-                return p.symbol+' 账户核验受阻，暂停新开仓；后台重试中'
+                try:
+                    traders = self._symbol_traders(p.symbol)
+                except PositionReadUnavailable as exc:
+                    return p.symbol+'：'+str(exc)+'；后台重试中'
+                names = {'lighter': 'Lighter 主网', 'lighter_rh': 'Lighter RH',
+                         'arcus': 'Arcus', 'standx': 'StandX'}
+                errors = [names.get(trader.venue, trader.venue)+'：'+self.errors[key]
+                          for leg, trader in traders.items()
+                          for key in [('account', p.symbol, leg)] if key in self.errors]
+                return (p.symbol+' · '+'；'.join(errors)+'；后台重试中' if errors else
+                        p.symbol+' 账户快照缺失或过期，暂停新开仓；后台重试中')
             check = self.checks.get(p.id, {})
             age = age_seconds(check.get('last_success_at') or p.open_time.astimezone().isoformat())
             if age is None or age > 10:
@@ -454,8 +503,19 @@ class PositionMonitor:
                     row['exit_reference_net_pnl_usdc'] = estimate.get('reference_net_pnl_usdc')
                     row['exit_movement_cost_usdc'] = estimate.get('movement_cost_usdc')
                     row['exit_closing_fee_usdc'] = estimate.get('closing_fee_usdc')
+                    row['exit_funding_by_leg'] = {name: plan.get('funding_usdc')
+                        for name, plan in estimate.get('legs', {}).items()}
                     row['exit_estimate_at'] = estimate.get('observed_at')
                     row['exit_minimum_usdc'] = self.strategy.close_min_profit_usdc + self.strategy.close_cost_reserve_usdc
+            if p.grid_cycle_id and p.status == 'open':
+                try:
+                    estimate = self.grid_estimate(p)  # Existing layer-scoped cache only.
+                except PositionReadUnavailable:
+                    pass
+                else:
+                    row['exit_funding_by_leg'] = {name: plan.get('funding_usdc')
+                        for name, plan in estimate.get('legs', {}).items()}
+                    row['exit_estimate_at'] = estimate.get('observed_at')
             row['entry_prices'] = [p.entry_price_variational, p.entry_price_lighter]
             row['entry_accounting'] = p.entry_accounting
             rows.append(row)
@@ -463,9 +523,14 @@ class PositionMonitor:
                    'running': not self.closed, 'entry_paused': self.entry_blocked, 'positions': rows,
                    'entry_pause_reason': self.entry_block_reason,
                    'read_tasks': {'active':len(self.jobs),'timed_out_pending':len(self.expired_jobs)},
+                   'read_task_details': [dict(trace.snapshot(), timed_out=f in self.expired_jobs)
+                                         for f, trace in list(self.read_traces.items())[:32]],
+                   'recent_read_failures': list(self.recent_read_failures),
+                   'funding_read_tasks': self.strategy._exit_funding_reads.diagnostics(),
                    'stop_reason': self.strategy.halted_reason,
                    'read_only': bool(self.strategy.halted_reason),
-                   'profit_exit_guard_version': 3, 'entry_scan_pipeline_version': 10,
+                   'profit_exit_guard_version': 3, 'entry_scan_pipeline_version': 12,
+                   'entry_margin_policy_version': 1,
                    'entry_profit_model_version': 2 if self.strategy.target_return_enabled else 1,
                    'entry_budget_policy_version': 2,
                    'channel_policy_version': 2, 'execution_latency_version': 2,
@@ -489,6 +554,7 @@ class PositionMonitor:
 
     def close(self):
         self.closed = True
+        self.strategy._exit_funding_reads.close()
         self.publish()
 
 

@@ -8,6 +8,7 @@ STATUS_CODES = frozenset(('FILLED', 'PARTIALLY_FILLED', 'PARTIAL', 'CANCELED',
                          'CANCELLED', 'MARGIN_CANCELED', 'REJECTED', 'EXPIRED',
                          'OPEN', 'NEW', 'PENDING', 'ACCEPTED'))
 REASON_CODES = {
+    'IOC_NOT_ENOUGH_LIQUIDITY': '保护限价范围内流动性不足',
     'FILL_WILL_EXCEED_TRADING_BOUND': '成交将触及盘外交易价格边界',
     'INSUFFICIENT_MARGIN': '保证金不足',
     'INSUFFICIENT_BALANCE': '可用余额不足',
@@ -24,6 +25,16 @@ REASON_CODES = {
     'USER_CANCELED': '用户撤单',
     'USER_CANCELLED': '用户撤单',
 }
+
+
+def lighter_order_diagnostics(status, limit_price):
+    known = status in ('filled', 'canceled', 'canceled-not-enough-liquidity')
+    result = order_diagnostics(dict(
+        status='FILLED' if status == 'filled' else 'CANCELED', time_in_force='IOC',
+        limit_price=limit_price,
+        platform_reason_code='IOC_NOT_ENOUGH_LIQUIDITY' if status == 'canceled-not-enough-liquidity' else None))
+    result['platform_status'] = status if known else None
+    return result
 
 
 def order_diagnostics(row):

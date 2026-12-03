@@ -2,6 +2,8 @@
 from src.common.market_data import PublicClient, MarketDataError, number
 from src.common.discovery import EmptyBookError
 from decimal import Decimal
+import time
+import threading
 
 
 class LighterApiTrader:
@@ -17,24 +19,52 @@ class LighterApiTrader:
         self.account_index = account_index
         self.client = PublicClient(self.base_url, api.get('cache_seconds', 10), session,
                                    api.get('proxy_url'), api.get('request_timeout', 45))
+        # Only immutable lookup identities are reused by account/funding GETs.
+        # Prices, fees, trading status and order constraints keep their own TTLs.
+        self._identity_lock = threading.Lock()
+        self._market_identities = {}
+        self._identity_catalog_at = None
 
-    def get_markets(self):
+    def get_markets(self, *, request_timeout=None):
         # Lighter's current public catalog endpoint is ``orderBooks``.  The
         # former ``orderBookDetails`` route is still referenced in older
         # examples, but the mainnet CloudFront/WAF currently answers it with
         # HTTP 405.  Accept the legacy response key as well so injected test
         # clients and older deployments remain compatible.
-        data, fetched_at = self.client.get('/api/v1/orderBooks')
+        options = {'request_timeout': request_timeout} if request_timeout is not None else {}
+        data, fetched_at = self.client.get('/api/v1/orderBooks', **options)
         items = data.get('order_books') or data.get('order_book_details')
         if not isinstance(items, list) or not items:
             raise MarketDataError('Lighter order_books 缺失')
-        return {row['symbol']: row for row in items
-                if row.get('market_type') == 'perp'}, fetched_at
+        markets = {row['symbol']: row for row in items
+                   if row.get('market_type') == 'perp'}
+        with self._identity_lock:
+            if fetched_at != self._identity_catalog_at:
+                observed = time.monotonic()
+                identities = {}
+                for symbol, row in markets.items():
+                    market_id = row.get('market_id')
+                    if isinstance(market_id, int) and not isinstance(market_id, bool) and market_id >= 0:
+                        identities[symbol] = (observed, market_id, fetched_at)
+                self._market_identities = identities
+                self._identity_catalog_at = fetched_at
+        return markets, fetched_at
 
-    def get_market(self, symbol):
-        markets, fetched_at = self.get_markets()
+    def get_market(self, symbol, *, request_timeout=None, identity_only=False):
+        if identity_only:
+            with self._identity_lock:
+                cached = self._market_identities.get(symbol)
+            if cached and 0 <= time.monotonic()-cached[0] < 3600:
+                return {'symbol': symbol, 'market_id': cached[1]}, cached[2]
+        options = {'request_timeout': request_timeout} if request_timeout is not None else {}
+        markets, fetched_at = self.get_markets(**options)
         if symbol not in markets:
             raise MarketDataError(f'Lighter 未上线永续市场 {symbol}')
+        if identity_only:
+            market_id = markets[symbol].get('market_id')
+            if not isinstance(market_id, int) or isinstance(market_id, bool) or market_id < 0:
+                raise MarketDataError('Lighter 合约编号无效')
+            return {'symbol': symbol, 'market_id': market_id}, fetched_at
         return markets[symbol], fetched_at
 
     def get_market_risk(self, symbol):
@@ -126,34 +156,45 @@ class LighterApiTrader:
         return self.get_account_info()['accounts'][0]
 
     def get_position_funding(self, symbol, start_timestamp_ms, end_timestamp_ms,
-                             limit=100):
-        """Read settled position-funding rows for one account and market.
+                             limit=100, *, authorization=None, market_id=None):
+        """Read settled position-funding rows for one account and its markets.
 
         Lighter exposes this as a read-only account endpoint.  Keep the raw
         rows bounded and return a completion flag so callers never treat a
         truncated page as a zero-funding result.
         """
-        market, _ = self.get_market(symbol)
+        if market_id is None:
+            market, _ = self.get_market(symbol, request_timeout=2.)
+            market_id = market['market_id']
+        market_ids = ([int(i) for i in market_id] if isinstance(market_id, (list, tuple))
+                      else int(market_id))
+        deadline = time.monotonic() + 4
         params = {
             'account_index': self.account_index,
             'limit': max(1, min(int(limit), 100)),
-            'market_ids': str(market['market_id']),
+            'market_ids': tuple(market_ids) if isinstance(market_ids, list) else str(market_ids),
             'start_timestamp': int(start_timestamp_ms),
             'end_timestamp': int(end_timestamp_ms),
         }
         rows = []
         cursor = None
         for _ in range(20):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise MarketDataError('资金费读取超时，等待后台重试')
             if cursor:
                 params['cursor'] = cursor
-            data, fetched_at = self.client.get('/api/v1/positionFunding', params, ttl=0)
+            options = {'request_timeout': min(2., remaining)}
+            if authorization:
+                options['headers'] = {'Authorization': authorization}
+            data, fetched_at = self.client.get('/api/v1/positionFunding', params, ttl=0, **options)
             page = data.get('position_fundings')
             if not isinstance(page, list):
                 raise MarketDataError('Lighter positionFunding 数据缺失')
             rows.extend(row for row in page if isinstance(row, dict))
             cursor = data.get('next_cursor')
             if not cursor:
-                return {'symbol': symbol, 'market_id': int(market['market_id']),
+                return {'symbol': symbol, 'market_id': market_ids,
                         'rows': rows, 'complete': True, 'fetched_at': fetched_at}
         raise MarketDataError('Lighter positionFunding 分页未完整读取')
 

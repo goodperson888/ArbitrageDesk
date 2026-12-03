@@ -522,6 +522,201 @@ class MultiPositionTests(unittest.TestCase):
         self.assertEqual([p.symbol for p in self.s.positions if p.status == 'open'], ['ETH', 'SOL'])
         self.assertEqual(self.s.reconcile_open_positions(0), 'ok')
 
+    def test_cross_group_closes_overlap_two_groups_and_persist_only_on_coordinator(self):
+        positions = [self.enter(symbol, route) for symbol, route in (('BTC', 0), ('ETH', 1), ('SOL', 2))]
+        self.s.activate_route(0)
+        released = threading.Event()
+        entered, owner, writers = set(), threading.get_ident(), []
+        guard = threading.Lock()
+        originals = {t: t.close_position for t in (self.a, self.b, self.c)}
+        def slow(trader):
+            def close(symbol, *args, **kwargs):
+                with guard:
+                    entered.add((symbol, trader.venue))
+                if symbol in ('BTC', 'ETH'):
+                    self.assertTrue(released.wait(2))
+                else:
+                    self.assertTrue(any(p.status == 'closed' for p in positions[:2]))
+                return originals[trader](symbol, *args, **kwargs)
+            return close
+        def observe():
+            if released.is_set():
+                return
+            self.assertEqual(sum(p.status == 'closing' for p in positions), 2)
+            self.assertEqual(len(entered), 4)
+            released.set()
+        original_save = self.s._save
+        def save():
+            writers.append(threading.get_ident())
+            return original_save()
+        with patch.object(self.a, 'close_position', side_effect=slow(self.a)), \
+                patch.object(self.b, 'close_position', side_effect=slow(self.b)), \
+                patch.object(self.c, 'close_position', side_effect=slow(self.c)), \
+                patch.object(self.s, '_save', side_effect=save):
+            result = self.s.close_positions([(p, '手动双平') for p in positions], observe=observe)
+        self.assertEqual(set(writers), {owner})
+        self.assertTrue(all(result.values()))
+        self.assertTrue(all(p.status == 'closed' for p in positions))
+        self.assertEqual({t: len(t.closes) for t in originals}, {self.a: 2, self.b: 2, self.c: 2})
+
+    def test_cross_group_unknown_drains_peer_and_never_launches_third(self):
+        positions = [self.enter(symbol) for symbol in ('BTC', 'ETH', 'SOL')]
+        release, eth_started = threading.Event(), threading.Event()
+        original = self.a.close_position
+        def close(symbol, *args, **kwargs):
+            if symbol == 'BTC':
+                self.assertTrue(eth_started.wait(2))
+                raise TimeoutError('unknown fill')
+            if symbol == 'ETH':
+                eth_started.set()
+                self.assertTrue(release.wait(2))
+            return original(symbol, *args, **kwargs)
+        def observe():
+            self.assertTrue(self.s.halted_reason)
+            release.set()
+        with patch.object(self.a, 'close_position', side_effect=close):
+            result = self.s.close_positions([(p, '手动双平') for p in positions], observe=observe)
+        self.assertFalse(result[positions[0].id])
+        self.assertTrue(result[positions[1].id])
+        self.assertNotIn(positions[2].id, result)
+        self.assertEqual([p.status for p in positions], ['reconcile_required', 'closed', 'open'])
+        self.assertFalse(any(symbol == 'SOL' for symbol, size in self.a.closes+self.b.closes))
+
+    def test_cross_group_same_account_and_symbol_keeps_layers_sequential(self):
+        first, second = self.enter('BTC'), self.enter('ETH')
+        second.symbol = 'BTC'
+        for trader, name in ((self.a, 'variational'), (self.b, 'lighter')):
+            trader.exposures['BTC'] += trader.exposures.pop('ETH')
+        original = self.a.close_position
+        seen = []
+        def close(*args, **kwargs):
+            seen.append(sum(p.status == 'closing' for p in (first, second)))
+            return original(*args, **kwargs)
+        with patch.object(self.a, 'close_position', side_effect=close):
+            result = self.s.close_positions([(first, '手动双平'), (second, '手动双平')])
+        self.assertTrue(all(result.values()))
+        self.assertEqual(seen, [1, 1])
+
+    def test_cross_group_stop_drains_signed_groups_and_keeps_third_open(self):
+        positions = [self.enter(symbol) for symbol in ('BTC', 'ETH', 'SOL')]
+        release, stop = threading.Event(), threading.Event()
+        original = self.a.close_position
+        def close(*args, **kwargs):
+            self.assertTrue(release.wait(2))
+            return original(*args, **kwargs)
+        def observe():
+            stop.set()
+            release.set()
+        with patch.object(self.a, 'close_position', side_effect=close):
+            result = self.s.close_positions([(p, '手动双平') for p in positions],
+                observe=observe, stopping=stop.is_set)
+        self.assertEqual(len(result), 2)
+        self.assertEqual([p.status for p in positions], ['closed', 'closed', 'open'])
+
+    def test_one_failed_account_group_does_not_block_another_verified_exit(self):
+        failed, healthy = self.enter('BTC', 0), self.enter('ETH', 1)
+        readers = self.s.position_traders(healthy)
+        def accounts(symbol):
+            if symbol == 'BTC':
+                raise TimeoutError('unavailable')
+            return tuple(t.position_snapshot(symbol) for t in readers)
+        monitor = SimpleNamespace(accounts=accounts, entry_blocked=True,
+                                  poll=Mock(), closing=Mock(), publish_tick=Mock())
+        self.s.position_monitor = monitor
+        worker = self.worker()
+        with patch.object(self.s, 'close_reason', return_value='获利平仓'), \
+                patch.object(worker, '_attempt_candidates') as entry:
+            worker.run(max_cycles=1)
+        self.assertEqual(failed.status, 'open')
+        self.assertEqual(healthy.status, 'closed')
+        self.assertIsNone(self.s.halted_reason)
+        entry.assert_not_called()
+
+    def test_verified_group_proof_rejects_changed_exposure_and_expiry(self):
+        first, second = self.enter('BTC', 0), self.enter('ETH', 1)
+        original = self.a.position_snapshot
+        def read(symbol):
+            if symbol == 'BTC':
+                raise TimeoutError()
+            return original(symbol)
+        with patch.object(self.a, 'position_snapshot', side_effect=read):
+            self.assertEqual(self.s.reconcile_open_positions(0), 'unavailable')
+        self.assertFalse(self.s.position_account_ready(first))
+        self.assertTrue(self.s.position_account_ready(second))
+        second.variational_size *= .5
+        self.assertFalse(self.s.position_account_ready(second))
+        second.variational_size *= 2
+        proof = self.s._position_account_proofs[second.id]
+        self.s._position_account_proofs[second.id] = (proof[0]-6, proof[1])
+        self.assertFalse(self.s.position_account_ready(second))
+
+    def test_failed_peer_does_not_hide_a_real_exposure_mismatch(self):
+        self.enter('BTC', 0)
+        second = self.enter('ETH', 1)
+        self.s._entry_position_settling.clear()
+        self.a.exposures['ETH'] *= 2
+        original = self.a.position_snapshot
+        def read(symbol):
+            if symbol == 'BTC':
+                raise TimeoutError()
+            return original(symbol)
+        with patch.object(self.a, 'position_snapshot', side_effect=read):
+            self.assertEqual(self.s.reconcile_open_positions(0), 'halted')
+        self.assertEqual(second.status, 'reconcile_required')
+        self.assertFalse(self.s.position_account_ready(second))
+
+    def test_peer_failure_logs_are_bounded_and_new_monitor_failure_revokes_proof(self):
+        self.enter('BTC', 0)
+        healthy = self.enter('ETH', 1)
+        readers = self.s.position_traders(healthy)
+        def accounts(symbol):
+            if symbol == 'BTC':
+                raise TimeoutError()
+            return tuple(t.position_snapshot(symbol) for t in readers)
+        monitor = SimpleNamespace(accounts=Mock(side_effect=accounts))
+        self.s.position_monitor = monitor
+        with patch.object(self.s.history, 'append_diagnostic') as log:
+            self.assertEqual(self.s.reconcile_open_positions(0), 'unavailable')
+            self.assertEqual(self.s.reconcile_open_positions(0), 'unavailable')
+        self.assertEqual(log.call_count, 1)
+        self.assertTrue(self.s.position_account_ready(healthy))
+        monitor.accounts.side_effect = TimeoutError()
+        self.assertFalse(self.s.position_account_ready(healthy))
+
+    def test_close_receipt_wait_keeps_peer_observed_on_coordinator(self):
+        closing, peer = self.enter('BTC', 0), self.enter('ETH', 1)
+        worker = self.worker()
+        monitor = SimpleNamespace(poll=Mock(), publish_tick=Mock())
+        self.s.position_monitor = monitor
+        release = threading.Event()
+        submitted = {t.venue: threading.Event() for t in (self.a, self.b)}
+        coordinator, observed = threading.get_ident(), []
+        def slow(trader, original):
+            def call(*args, **kwargs):
+                submitted[trader.venue].set()
+                if not release.wait(2):
+                    raise AssertionError('close monitor did not run')
+                return original(*args, **kwargs)
+            return call
+        def poll(*args, **kwargs):
+            self.assertTrue(all(event.is_set() for event in submitted.values()))
+            self.assertFalse(kwargs['wait_for_reads'])
+            observed.append(threading.get_ident())
+            worker.kill_path.touch()
+            release.set()
+        monitor.poll.side_effect = poll
+        with patch.object(self.a, 'close_position', side_effect=slow(self.a, self.a.close_position)), \
+                patch.object(self.b, 'close_position', side_effect=slow(self.b, self.b.close_position)), \
+                patch.object(self.s, 'close_reason', return_value=None) as checks, \
+                worker._discovery_session():
+            self.s.close_position(closing, reason='手动双平')
+        self.assertEqual(closing.status, 'closed')
+        self.assertEqual(peer.status, 'open')
+        self.assertEqual(observed, [coordinator])
+        checks.assert_called_with(peer)
+        monitor.publish_tick.assert_called()
+        self.assertIsNone(self.s.close_wait_callback)
+
     def test_receipt_wait_keeps_other_group_observed_and_stop_does_not_abandon_hedge(self):
         first = self.enter('BTC')
         monitor = SimpleNamespace(entry_blocked=False, poll=Mock(), publish=Mock())

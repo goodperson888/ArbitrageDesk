@@ -170,6 +170,7 @@ class ManualCloseController:
             return False
         self._load()
         handled = False
+        eligible = {}
         for key, request in list(self.pending.items()):
             position = next((p for p in strategy.positions if p.id == request['position_id']), None)
             if position is None or (position.manual_close.get('id') == key and
@@ -190,22 +191,43 @@ class ManualCloseController:
                 self.pending.pop(key, None)
                 self.seen.add(key)
                 continue
-            if not account_ready:
+            if not (account_ready(position) if callable(account_ready) else account_ready):
                 self._record(position, request, 'waiting_account', '等待账户持仓核验，尚未发送双平')
                 continue
-            # Persist consumption BEFORE calling transports. A lost response,
-            # a worker restart or another browser cannot repeat this request.
+            eligible[position.id] = (position, request)
+        def ready(position):
+            request = eligible[position.id][1]
+            age = age_seconds(request.get('requested_at'))
+            return (position.status == 'open' and age is not None and 0 <= age <= MAX_AGE
+                    and request.get('fingerprint') == identity(position)
+                    and (account_ready(position) if callable(account_ready) else account_ready))
+        def started(position):
+            request = eligible[position.id][1]
+            key = request['id']
+            # Persist consumption BEFORE either transport can submit.
             self._record(position, request, 'executing', '正在同时只减仓平掉本组双腿')
             self.pending.pop(key, None)
             self.seen.add(key)
             strategy.history.append('manual_close_requested', position_id=position.id,
                                     symbol=position.symbol, request_id=key, reason=REASON)
             self.monitor.closing(position)
-            strategy.close_position(position, reason=REASON)
+        def finished(position):
+            request = eligible[position.id][1]
             state = 'closed' if position.status == 'closed' else 'reconcile_required' if strategy.halted_reason else 'blocked'
             self._record(position, request, state, '双腿成交已确认' if state == 'closed' else
                          '双平未完整确认，请核对剩余仓位及订单，禁止重复发送')
             self.monitor.publish()
-            if strategy.halted_reason:
-                break
+        batch = getattr(type(strategy), 'close_positions', None)
+        if callable(batch):
+            strategy.close_positions([(p, REASON) for p, request in eligible.values()],
+                  ready=ready, on_start=started, on_done=finished,
+                  observe=lambda: self.worker._monitor_during_close_wait(None),
+                  stopping=self.worker.stop_event.is_set)
+        else:
+            for position, request in eligible.values():
+                if strategy.halted_reason or not ready(position):
+                    break
+                started(position)
+                strategy.close_position(position, reason=REASON)
+                finished(position)
         return handled

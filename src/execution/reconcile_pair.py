@@ -140,6 +140,11 @@ def reconcile_pair(root, venues, state_venues=None):
                                 if item.get('symbol')))
     config = ConfigLoader(root / 'config/config.yaml')
     values = dotenv_values(root / '.env')
+    if state.get('migration_accounts') is not None:
+        from src.execution.position_transfer import account_bindings
+        expected = account_bindings({'.env': values, 'config/config.yaml': config.config}, managed_scope)
+        if state['migration_accounts'] != expected:
+            raise ValueError('当前平台账户与导入持仓的原账户不一致')
     clients = {}
     account_snapshots = {}
     funding_readers = {}

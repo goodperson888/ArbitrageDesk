@@ -50,6 +50,10 @@ class LighterOrderStream:
             return dict(entry['row'])
         return None
 
+    def intent_age(self, market, client_index):
+        entry = self._intents.get((market, client_index))
+        return max(0, time.monotonic() - entry['at']) if entry is not None else 0
+
     async def wait_order(self, market, client_index):
         entry = self._intents.get((market, client_index))
         if entry is None:

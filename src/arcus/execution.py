@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import json
 import copy
+import hashlib
 import math
 import queue
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from decimal import Decimal
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
@@ -25,14 +26,17 @@ import httpx
 from src.common.comparison import depth_price
 from src.common.market_data import age_seconds, normalize_quote_time, cached_quote_time
 from src.common.rate_limit import RateLimitGate
+from src.common.request_stats import request as measure_request, event as request_event
 from src.common.discovery import DiscoveryCooldown
 from src.execution.orders import (decimal, direction, fresh_quote, unknown,
                                   check_submit_deadline, SubmissionWindowExpired)
 from src.execution.precheck import EntryPrecheckMixin, account_transaction
 from src.execution.preparation import preparation_book, prepared_book
 from src.execution.receipt_diagnostics import DIAGNOSTIC_FIELDS, order_diagnostics
+from src.execution.read_trace import read_phase
 from src.arcus.pricing import PriceGridError, protective_limit, validate_placement_price
 from src.arcus.trading_bounds import validate_trading_quote
+from src.arcus.account_transport import AccountReadTransport
 
 
 TERMINAL_STATUSES = {
@@ -200,6 +204,11 @@ class _ArcusWebSocket:
         self._order_updates = threading.Condition()
         self.last_error = None
         self.account_revision = 0
+        self.positions_revision = 0
+        self._revision_lock = threading.Lock()
+        self._account_notifications = {}
+        self._position_notifications = {}
+        self._diagnostic_path = RateLimitGate(url).path
 
     def start(self, timeout=12):
         if self._thread and self._thread.is_alive():
@@ -214,12 +223,14 @@ class _ArcusWebSocket:
 
     def _run(self):
         try:
+            request_event(getattr(self, '_diagnostic_path', None), 'private_ws_connect_attempt')
             from websockets.sync.client import connect
             with connect(self.url, proxy=self.proxy or None, open_timeout=10,
                          ping_interval=20, ping_timeout=20) as ws:
                 self._ws = ws
                 self._send_subscriptions()
                 self._ready.set()
+                request_event(getattr(self, '_diagnostic_path', None), 'private_ws_connect')
                 while not self._stop.is_set():
                     try:
                         raw = ws.recv(timeout=1)
@@ -238,7 +249,12 @@ class _ArcusWebSocket:
         finally:
             self._ws = None
             self._ready.clear()
-            self.account_revision += 1
+            with self._revision_lock:
+                self._account_notifications.clear()
+                self._position_notifications.clear()
+                self.account_revision += 1
+                self.positions_revision += 1
+            request_event(getattr(self, '_diagnostic_path', None), 'private_ws_disconnect')
 
     def _send_subscriptions(self):
         for payload in (
@@ -252,6 +268,48 @@ class _ArcusWebSocket:
              "accountIndex": self.account_index},
         ):
             self._ws.send(json.dumps(payload, separators=(",", ":")))
+
+    def account_read_revision(self):
+        with self._revision_lock:
+            return self._ready.is_set(), self.account_revision, self.positions_revision
+
+    @staticmethod
+    def _position_digest(channel, contents):
+        # Ignore only recognized valuation fields. Unknown fields, position
+        # direction/quantity/entry changes and liquidation signals stay strict.
+        times = {'timestamp', 'timestampMs', 'updatedAt', 'updated_at'}
+        valuation = {'markPx', 'markPrice', 'indexPrice', 'unrealizedPnl',
+                     'unrealizedPnL', 'unrealizedPnlUsd', 'positionValueNotional', 'marginUsed'}
+        balances = {'freeCollateral', 'availableBalance', 'available_balance',
+                    'equity', 'accountEquity', 'accountValue', 'totalCollateral', 'balance'}
+        def positions(rows):
+            values = list(rows.values()) if isinstance(rows, dict) else rows
+            if not isinstance(values, list) or not all(isinstance(row, dict) for row in values):
+                raise ValueError('持仓集合格式未知')
+            if isinstance(rows, dict):
+                return {key: {k: v for k, v in row.items() if k not in valuation | times}
+                        for key, row in rows.items()}
+            if not isinstance(rows, list):
+                raise ValueError('持仓集合格式未知')
+            return sorted(json.dumps({k: v for k, v in row.items() if k not in valuation | times},
+                sort_keys=True, separators=(',', ':'), allow_nan=False) for row in rows)
+        def account(row):
+            result = {k: v for k, v in row.items() if k not in balances | valuation | times}
+            if 'positions' in result:
+                result['positions'] = positions(result['positions'])
+            return result
+        projected = {k: v for k, v in contents.items() if k not in times}
+        if channel == 'positions':
+            # Mapping keys retain market/account identity. Account snapshots
+            # embed this same collection and require the same projection.
+            projected['positions'] = positions(contents['positions'])
+        else:
+            if 'account' in contents:
+                projected['account'] = account(contents['account'])
+            else:
+                projected = account(contents)
+        return hashlib.sha256(json.dumps(projected, sort_keys=True,
+            separators=(',', ':'), allow_nan=False).encode()).digest()
 
     def _handle(self, raw):
         try:
@@ -269,9 +327,45 @@ class _ArcusWebSocket:
         channel = message.get("channel")
         contents = message.get("contents") or {}
         if channel in ('orders', 'userFills', 'positions', 'account'):
-            # Notifications invalidate REST evidence; partial messages are
-            # never interpreted as an authoritative empty account.
-            self.account_revision += 1
+            # Repeated identical snapshots are not another account change.
+            # Keep only a digest, never raw account payloads. Unknown/empty
+            # messages still invalidate; changed valuation fields do too.
+            digest = None
+            snapshot = False
+            if channel == 'positions' and isinstance(contents, dict):
+                rows = contents.get('positions')
+                if isinstance(rows, dict):
+                    rows = list(rows.values())
+                snapshot = isinstance(rows, list) and all(
+                    isinstance(row, dict) and
+                    _row_value(row, 'marketDisplayName', 'symbol', 'market', 'marketId') is not None and
+                    _number(_row_value(row, 'positionSize', 'size', 'quantity', 'qty')) is not None
+                    for row in rows)
+            elif channel == 'account' and isinstance(contents, dict):
+                row = contents.get('account', contents)
+                snapshot = isinstance(row, dict) and _number(_row_value(
+                    row, 'freeCollateral', 'availableBalance', 'available_balance')) is not None
+            # Fills/order events and unrecognized delta messages always
+            # invalidate, even when two events happen to look identical.
+            if snapshot:
+                try:
+                    digest = hashlib.sha256(json.dumps(
+                        contents, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).digest()
+                except (TypeError, ValueError):
+                    pass
+            position_digest = None
+            if snapshot:
+                try:
+                    position_digest = self._position_digest(channel, contents)
+                except (TypeError, ValueError):
+                    pass
+            with self._revision_lock:
+                if digest is None or self._account_notifications.get(channel) != digest:
+                    self.account_revision += 1
+                if position_digest is None or self._position_notifications.get(channel) != position_digest:
+                    self.positions_revision += 1
+                self._account_notifications[channel] = digest
+                self._position_notifications[channel] = position_digest
         if channel == "orders":
             rows = list(contents) if isinstance(contents, list) else []
             if isinstance(contents, dict):
@@ -346,12 +440,14 @@ class _ArcusWebSocket:
 
 
 class _AccountReadFlights:
-    """Share GETs; only passive monitoring may reuse a subsecond snapshot."""
-    def __init__(self):
+    """Share GETs and failure backoff; reuse success only for passive monitoring."""
+    def __init__(self, check_ready=lambda: None):
         self.lock = threading.Lock()
+        self.check_ready = check_ready
         self.epoch = 0
         self.pending = {}
         self.monitor_cache = {}
+        self.failures = {}
 
     def invalidate(self):
         with self.lock:
@@ -361,40 +457,75 @@ class _AccountReadFlights:
     def read(self, path, reader, revision):
         return self._read(path, reader, revision, monitor=False)[0]
 
-    def read_monitor(self, path, reader, revision):
-        return self._read(path, reader, revision, monitor=True)
+    def read_monitor(self, path, reader, revision, *, revision_key=None):
+        # Both modes capture the same full revision at GET start. Only the
+        # passive caller projects it; joining a passive flight never weakens
+        # the foreground caller's original full-revision checks.
+        return self._read(path, reader, revision, monitor=True, revision_key=revision_key)
 
-    def _read(self, path, reader, revision, *, monitor):
+    def _read(self, path, reader, revision, *, monitor, revision_key=None):
+        def matches(a, b):
+            if revision_key is None:
+                return a == b
+            return a[0] == b[0] and revision_key(a[1]) == revision_key(b[1])
         with self.lock:
             token = self.epoch, revision()
             cached = self.monitor_cache.get(path)
-            if monitor and cached and cached[0] == token and 0 <= time.monotonic()-cached[1] <= .5:
+            if monitor and cached and matches(cached[0], token) and 0 <= time.monotonic()-cached[1] <= .5:
                 return copy.deepcopy(cached[2])
-            key = path, token
-            future = self.pending.get(key)
-            owner = future is None
+            failure = self.failures.get(path)
+            if failure and time.monotonic() < failure[0]:
+                # A newer cross-process 429 takes precedence over a cached
+                # local pool/network failure, without sending another GET.
+                self.check_ready()
+                raise failure[1]
+            # A stream notification cannot create a second GET alongside an
+            # existing read. Join it, then reject its old revision below.
+            # A real local submission still gets its own new epoch.
+            key = path, self.epoch
+            pending = self.pending.get(key)
+            owner = pending is None
             if owner:
-                future = self.pending[key] = Future()
+                future = Future()
+                source_token = token
+                self.pending[key] = future, source_token
                 started, observed_at = time.monotonic(), _iso_now()
+            else:
+                future, source_token = pending
         if owner:
             try:
-                value = reader(), observed_at
+                with read_phase('account_rest', 'arcus'):
+                    value = reader(), observed_at
                 with self.lock:
-                    if token == (self.epoch, revision()):
+                    if matches(token, (self.epoch, revision())):
                         self.monitor_cache[path] = token, started, value
+                    if token[0] == self.epoch:
+                        self.failures.pop(path, None)
                 future.set_result(value)
             except Exception as exc:
                 with self.lock:
-                    self.monitor_cache.pop(path, None)
+                    if token[0] == self.epoch:
+                        self.monitor_cache.pop(path, None)
+                        self.failures[path] = (time.monotonic()+max(
+                            5, float(getattr(exc, 'retry_after_seconds', 0))), exc)
                 future.set_exception(exc)
             finally:
                 with self.lock:
                     self.pending.pop(key, None)
         # A slow owner cannot hold another caller indefinitely. No retry is
         # made here; the normal monitor can recover on a later cycle.
-        value = future.result(timeout=3)
-        with self.lock:
-            if token != (self.epoch, revision()):
+        if owner:
+            value = future.result()
+        else:
+            with read_phase('account_shared_wait', 'arcus'):
+                try:
+                    value = future.result(timeout=3)
+                except FutureTimeoutError as exc:
+                    if future.done():
+                        raise  # Preserve an actual transport TimeoutError.
+                    raise TimeoutError('Arcus 等待共享账户读取超时，原请求仍在进行') from exc
+        with read_phase('account_revision', 'arcus'), self.lock:
+            if not matches(source_token, token) or not matches(token, (self.epoch, revision())):
                 raise ValueError('Arcus 账户读取期间状态已变化，请重新核对')
         return copy.deepcopy(value)
 
@@ -416,9 +547,7 @@ class ArcusClient:
                                  trust_env=False)
         # Account monitoring must not queue behind public market scans. Order
         # submission stays on WS and receipt recovery keeps its existing pool.
-        self.account_http = httpx.Client(
-            timeout=httpx.Timeout(3., connect=2., pool=.5), proxy=proxy_url, trust_env=False,
-            limits=httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=5.))
+        self.account_http = AccountReadTransport(proxy_url)
         self.ws = _ArcusWebSocket(ws_url, proxy_url, wallet_address, self.account_index)
         self._markets = {}
         self._markets_at = 0.0
@@ -426,7 +555,7 @@ class ArcusClient:
         self._public_cache = {}
         self._public_cache_lock = threading.RLock()
         self._public_key_locks = tuple(threading.RLock() for _ in range(32))
-        self._account_reads = _AccountReadFlights()
+        self._account_reads = _AccountReadFlights(lambda: self.rate_limit.check())
 
     def _account_get(self, path):
         params = {"address": self.wallet_address, "accountIndex": self.account_index}
@@ -434,7 +563,7 @@ class ArcusClient:
         if reads is None:
             return self._get(path, params)
         return reads.read(path, lambda: self._get(path, params),
-                          lambda: (self.ws._ready.is_set(), self.ws.account_revision))
+                          self.ws.account_read_revision)
 
     def _account_changed(self):
         reads = getattr(self, '_account_reads', None)
@@ -469,12 +598,14 @@ class ArcusClient:
             from src.execution.preparation import is_preparing
             self.rate_limit.reserve_discovery(priority=is_preparing())
         options = ({'timeout':httpx.Timeout(3.,connect=2.,pool=.5)}
-                   if path in ('/v1/account','/v1/positions','/v1/orders') else {})
+                   if path in ('/v1/account','/v1/positions','/v1/orders','/v1/funding') else {})
         transport = (getattr(self, 'account_http', self.http)
                      if path in ('/v1/account', '/v1/positions') else self.http)
-        response = transport.get(self.base_url + path, params=params,
-                                 headers={"X-API-Key": self.api_key,
-                                          "Content-Type": "application/json"}, **options)
+        with measure_request(getattr(self.rate_limit, 'path', None), path, discovery) as measured:
+            response = transport.get(self.base_url + path, params=params,
+                                     headers={"X-API-Key": self.api_key,
+                                              "Content-Type": "application/json"}, **options)
+            measured[0] = response.status_code
         self.rate_limit.reject(response)
         response.raise_for_status()
         return response.json() if response.content else {}
@@ -498,6 +629,9 @@ class ArcusClient:
                             "step_size": row.get("stepSize", "0.000001"),
                             "min_base_amount": row.get("minOrderSize", 0),
                             "min_quote_amount": row.get("minOrderNotional", 0),
+                            "initial_margin_fraction": row.get("initialMarginFraction"),
+                            "off_hours_initial_margin_fraction": row.get("offHoursInitialMarginFraction"),
+                            "is_outside_rth": row.get("isOutsideRth"),
                             "trading_bounds": ({'lower': row.get('lowerTradingBound'),
                                                 'upper': row.get('upperTradingBound')}
                                                if 'lowerTradingBound' in row or 'upperTradingBound' in row else None),
@@ -547,9 +681,12 @@ class ArcusClient:
                 "updated_at": cached_quote_time(observed.isoformat(),effective_mono), "exchange_updated_at": exchange_observed,
                 "received_at": payload.get('_local_fetched_at') or _iso_now()}
 
-    def orderbook(self, symbol, discovery=False):
+    def orderbook(self, symbol, discovery=False, *, monitor=False):
         market = self.market(symbol)
-        payload = self._get("/v1/l2Orderbook/" + market["symbol"], ttl=.2, discovery=discovery)
+        # Passive quote and exit-estimate jobs share the same raw depth and
+        # in-flight GET. Foreground preparation retains its shorter reuse.
+        payload = self._get("/v1/l2Orderbook/" + market["symbol"],
+                            ttl=.5 if monitor else .2, discovery=discovery)
         body = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else payload
         bids = _levels(body.get("bids") if isinstance(body, dict) else [])
         asks = _levels(body.get("asks") if isinstance(body, dict) else [])
@@ -559,8 +696,10 @@ class ArcusClient:
             if bbo.get("ask") is not None: asks = [{"price": bbo["ask"], "size": bbo.get("ask_size") or 0}]
             updated = bbo["updated_at"]
         else:
-            updated = payload.get('_local_fetched_at') or _iso_now()
-        return {"symbol": _market_base(symbol), "fetched_at": updated, "bids": bids, "asks": asks}
+            updated = cached_quote_time(payload.get('_local_fetched_at') or _iso_now(),
+                                        payload.get('_local_fetched_monotonic'))
+        return {"symbol": _market_base(symbol), "fetched_at": updated, "bids": bids, "asks": asks,
+                "source": "arcus_rest_depth"}
 
     def account(self):
         payload = self._account_get("/v1/account")
@@ -578,7 +717,7 @@ class ArcusClient:
         params = {"address": self.wallet_address, "accountIndex": self.account_index}
         payload, observed_at = self._account_reads.read_monitor(
             '/v1/positions', lambda: self._get('/v1/positions', params),
-            lambda: (self.ws._ready.is_set(), self.ws.account_revision))
+            self.ws.account_read_revision, revision_key=lambda state: (state[0], state[2]))
         if isinstance(payload, dict) and isinstance(payload.get('data'), dict):
             payload = payload['data']
         return payload, observed_at
@@ -677,6 +816,9 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
         self.client, self.journal, self.account = client, journal, str(account)
         self.enabled, self.verified_fee_bps, self.poll_seconds = enabled, fee_bps, float(poll_seconds)
         self.lock = threading.RLock()
+        from src.execution.close_dispatch import CloseDispatch
+        self._close_dispatch = CloseDispatch(self.lock)
+        self._close_precheck_local = threading.local()
         self._reference_feed = None
         self._reference_symbols = ()
         self._reference_retry_at = 0
@@ -770,6 +912,19 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
     def entry_available_balance(state):
         return _number(_row_value(state['account'], 'freeCollateral', 'availableBalance', 'available_balance'))
 
+    def entry_margin(self, symbol, account_state, *, market=None):
+        from src.execution.entry_margin import EntryMargin, margin_fraction
+        market = market if market is not None else self._market(symbol)
+        standard = margin_fraction(market.get('initial_margin_fraction'))
+        outside = market.get('is_outside_rth')
+        if outside is False:
+            fraction = standard
+        else:
+            off_hours = margin_fraction(market.get('off_hours_initial_margin_fraction'))
+            # Unknown session state cannot assume the cheaper session's rule.
+            fraction = max(standard, off_hours)
+        return EntryMargin(fraction, source='market_initial_margin' if fraction < 1 else 'one_x_fallback')
+
     def read_entry_account_state(self):
         with ThreadPoolExecutor(max_workers=3) as pool:
             account = pool.submit(self.client.account)
@@ -851,13 +1006,20 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
         return dict(quote, fee_bps=self.verified_fee_bps,
                     bid_size=size(quote.get('bid_size')), ask_size=size(quote.get('ask_size')))
 
+    def cached_funding_forecast(self, symbol):
+        feed = self._reference_feed
+        return feed.funding_snapshot(symbol) if feed is not None else None
+
     def reconcile_funding(self, symbol, start_time, end_time):
         """Actual signed settlements, scoped to account, market and µs window."""
-        market = self._market(symbol)
+        from src.execution.read_trace import read_phase
+        with read_phase('market_catalog', 'arcus'):
+            market = self._market(symbol)
         start, end = int(start_time.timestamp()*1_000_000), int(end_time.timestamp()*1_000_000)
-        payload = self.client._get('/v1/funding', dict(address=self.client.wallet_address,
-            accountIndex=self.client.account_index, market=market['symbol'],
-            **{'from': start, 'to': end, 'limit': 1000}))
+        with read_phase('funding_rest', 'arcus'):
+            payload = self.client._get('/v1/funding', dict(address=self.client.wallet_address,
+                accountIndex=self.client.account_index, market=market['symbol'],
+                **{'from': start, 'to': end, 'limit': 1000}))
         rows = payload.get('fundingPayments') if isinstance(payload, dict) else None
         if not isinstance(rows, list) or len(rows) >= 1000:
             return None
@@ -876,7 +1038,14 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
 
     def get_position_mark_snapshot(self, symbol):
         bbo = self._reference_feed.snapshot(symbol) if self._reference_feed is not None else None
-        bbo = bbo or self.client.bbo(symbol)
+        if bbo is None:
+            # A depth snapshot also contains the reference BBO. Do not poll
+            # /bbo separately from the concurrent size-bound exit estimate.
+            with read_phase('reference_quote_rest', 'arcus'):
+                book = self.client.orderbook(symbol, monitor=True)
+            bbo = {'bid': max((row['price'] for row in book['bids'] if row['size'] > 0), default=None),
+                   'ask': min((row['price'] for row in book['asks'] if row['size'] > 0), default=None),
+                   'updated_at': book['fetched_at'], 'source': book.get('source', 'arcus_rest_depth')}
         from src.execution.position_monitor import PositionMonitor
         result = {'bid': bbo.get('bid'), 'ask': bbo.get('ask'),
                   'updated_at': bbo.get('updated_at'), 'source': bbo.get('source', 'arcus_rest'),
@@ -908,6 +1077,9 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
                     bids=[dict(price=quote['bid'], size=quote['bid_size'])],
                     asks=[dict(price=quote['ask'], size=quote['ask_size'])])
             return self.client.orderbook(symbol, discovery=True)
+        from src.execution.read_trace import current_read_kind
+        if current_read_kind() in ('quote', 'grid'):
+            return self.client.orderbook(symbol, monitor=True)
         return self.client.orderbook(symbol)
 
     def cached_sizing_book(self, symbol, quantity):
@@ -965,7 +1137,7 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
 
     def _position(self, symbol, payload=None):
         payload = self.client.positions() if payload is None else payload
-        rows = payload.get("positions", payload) if isinstance(payload, dict) else []
+        rows = payload.get("positions", payload) if isinstance(payload, dict) else payload
         if isinstance(rows, dict): rows = list(rows.values())
         base = _market_base(symbol)
         for row in rows if isinstance(rows, list) else []:
@@ -988,12 +1160,36 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
         snapshot['fetched_at'] = _iso_now()
         return snapshot
 
+    def prepare_close_retry(self, symbol, side, size, *, reuse_account=False):
+        from src.execution.account_evidence import AccountEvidence
+        close_side = 'sell' if direction(side) == 'buy' else 'buy'
+        proof = AccountEvidence(self, _market_base(symbol), size, close_side)
+        observed_at = _iso_now()
+        cache = getattr(self, '_account_snapshot_cache', None)
+        cached = cache.get() if reuse_account and cache is not None else None
+        if cached is not None:
+            proof.deadline = min(proof.deadline, cached[1] + cache.max_age)
+            state, observed_at = cached[0], None
+        else:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                positions = pool.submit(self.client.positions)
+                orders = pool.submit(self.client.orders)
+                state = {'account': {}, 'positions': positions.result(), 'orders': orders.result()}
+        self.validate_order(symbol, size, reduce_only=True, side=close_side, account_state=state)
+        snapshot = self._position(symbol, state['positions'])
+        snapshot['fetched_at'] = observed_at
+        if not proof.current(self, _market_base(symbol), size, close_side):
+            raise ValueError('Arcus 账户读取期间状态已变化，请重新核对')
+        return snapshot, proof
+
     def monitor_position_snapshot(self, symbol):
         """Project one shared account read without renewing its observation time."""
         payload, observed_at = self.client.monitor_positions()
-        if not isinstance(payload, dict) or not isinstance(payload.get('positions'), (list, dict)):
-            raise ValueError('Arcus 全账户持仓集合缺失')
-        snapshot = self._position(symbol, payload)
+        with read_phase('account_projection', 'arcus'):
+            if not isinstance(payload, list) and (not isinstance(payload, dict) or
+                    not isinstance(payload.get('positions'), (list, dict))):
+                raise ValueError('Arcus 全账户持仓集合缺失')
+            snapshot = self._position(symbol, payload)
         snapshot['fetched_at'] = observed_at
         return snapshot
 
@@ -1086,7 +1282,7 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
         if not reduce_only and (amount < decimal(market["min_base_amount"] or 0) or
                                 amount * reference_price < decimal(market["min_quote_amount"] or 0)):
             raise ValueError("未满足 Arcus 最小下单数量或金额")
-        if reduce_only:
+        if reduce_only and account_state is None:
             # Closing needs position and live-order evidence, not free
             # collateral. A slow balance GET must not age the exit quote.
             with ThreadPoolExecutor(max_workers=2) as pool:
@@ -1118,8 +1314,9 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
         if not reduce_only:
             if free is None:
                 raise ValueError("Arcus 账户可用保证金字段缺失，未发送订单")
-            if self.entry_capital_balance(free, symbol, side) < amount * reference_price:
-                raise ValueError("Arcus 可用保证金不足以覆盖保守的一倍名义金额")
+            margin = self.entry_margin(symbol, account_state, market=market)
+            if self.entry_capital_balance(free, symbol, side) < margin.required(amount * reference_price):
+                raise ValueError("Arcus 可用保证金不足以覆盖本次开仓需求")
             return {'available_balance': str(free), 'min_base_amount': market['min_base_amount'],
                     'min_quote_amount': market['min_quote_amount']}
 
@@ -1198,11 +1395,16 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
             observed = self.client.order_status(order_id)
         return observed if terminal(observed) else None
 
+    from src.execution.entry_scheduler import grouped_entry_submission
+
+    @grouped_entry_submission
     def place_order(self, symbol, side, size, price, slippage_bps, client_order_id, quote, reduce_only=False):
         if not self.live_ready:
             return {"success": False, "confirmed": True, "status": "rejected", "filled_size": 0,
                     "submitted": False, "error": self.live_blocker}
-        with self.lock:
+        from src.execution.entry_scheduler import current_entry
+        grouped_entry = current_entry() is not None and not reduce_only
+        with (self._close_dispatch.market(_market_base(symbol)) if reduce_only or grouped_entry else self.lock):
             try:
                 fresh_quote(quote, _market_base(symbol), size)
             except SubmissionWindowExpired as exc:
@@ -1229,14 +1431,23 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
                       "price": limit, "reference_price": str(price), "slippage_bps": str(slippage_bps),
                       "time_in_force": "IOC", "quote_updated_at": str(quote.get('updated_at') or ''),
                       "reduce_only": bool(reduce_only), "client_order_id": client_order_id}
-            row, new = self.journal.reserve(self.venue, self.account, client_order_id, intent)
+            row, new = self.journal.reserve(self.venue, self.account, client_order_id, intent,
+                **({'accepted_client_ids': self._close_dispatch.accepted_entries()} if grouped_entry else {}))
             if not new:
                 return json.loads(row["result"]) if row.get("result") else unknown("提交意图已存在，禁止重发")
             order_id = None
+            check_started = time.monotonic()
+            check_source = 'fresh'
             try:
                 try:
-                    close_checked = reduce_only and self._consume_close_precheck(symbol, size, normalized, quote)
-                    if not close_checked and not self.consume_entry_precheck(symbol, size, normalized, quote, reduce_only):
+                    from src.execution.account_evidence import consume_close_evidence
+                    close_checked = reduce_only and (consume_close_evidence(self, _market_base(symbol), size, normalized)
+                        or self._consume_close_precheck(symbol, size, normalized, quote))
+                    if close_checked:
+                        check_source = 'reused_close'
+                    elif self.consume_entry_precheck(symbol, size, normalized, quote, reduce_only):
+                        check_source = 'reused_entry'
+                    else:
                         self.validate_order(symbol, size, reduce_only, normalized)
                     # Account reads may take several seconds. A quote that
                     # was fresh on entry must still be fresh at submission.
@@ -1245,10 +1456,35 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
                     result = {"success": False, "confirmed": True, "status": "rejected", "filled_size": 0,
                               "submitted": False,
                               "error": "提交前账户检查失败，未发送订单：" + str(exc)}
+                    result.update(account_check_ms=round((time.monotonic()-check_started)*1000, 3),
+                                  account_check_source=check_source)
                     self.journal.finish(row["seq"], result)
                     return result
-                with self.account_mutation() as mutation:
+                check_info = dict(account_check_ms=round((time.monotonic()-check_started)*1000, 3),
+                                  account_check_source=check_source)
+                from src.execution.close_dispatch import CloseDispatchBlocked
+                dispatch = None
+                try:
+                    from src.execution.entry_scheduler import entry_submission_for
+                    def validate_send():
+                        fresh_quote(quote, _market_base(symbol), size)
+                        if reduce_only:
+                            from src.execution.account_evidence import recheck_close_evidence
+                            recheck_close_evidence(self, _market_base(symbol), size, normalized)
+                    dispatch = entry_submission_for(self) or self._close_dispatch.submission(client_order_id,
+                        validate=validate_send)
+                    dispatch.__enter__()
+                    dispatch.recheck()
+                except (CloseDispatchBlocked, ValueError) as exc:
+                    if dispatch is not None:
+                        dispatch.release()
+                    result = {'confirmed': True, 'status': 'rejected', 'filled_size': 0,
+                              'submitted': False, 'error': str(exc)}
+                    self.journal.finish(row['seq'], result)
+                    return result
+                with dispatch, self.account_mutation() as mutation:
                     with self.transport_stage('Arcus 签名发送', symbol):
+                        dispatch.sending()
                         args = (symbol, normalized, size, limit, client_order_id, reduce_only)
                         if quote.get('submit_deadline_monotonic') is not None:
                             accepted = self.client.submit(*args,
@@ -1260,6 +1496,7 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
                                   "error": accepted.get("error", "Arcus 下单被拒")}
                     else:
                         order_id = accepted["order_id"]
+                        dispatch.accepted()
                         with self.transport_stage('Arcus 成交回执查询', symbol):
                             observed = self._wait_for_order(order_id, symbol)
                         if observed is None:
@@ -1268,7 +1505,15 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
                         else:
                             result = self._receipt(observed, self.client.ws.fills.get(order_id), size)
                     mutation['confirmed'] = result.get('confirmed') is True
+                    result['submitted'] = True
+                    result['time_in_force'] = 'IOC'
+                    result['limit_price'] = float(limit)
+                    result.update(check_info)
+                    self.journal.finish(row['seq'], result)
+                    dispatch.complete(result)
+                    return result
             except (SubmissionWindowExpired, PriceGridError) as exc:
+                self._close_dispatch.reconciled(client_order_id, {'confirmed': True})
                 self.account_reconciled(True)
                 result = {'success': False, 'confirmed': True, 'status': 'rejected',
                           'filled_size': 0, 'submitted': False, 'error': str(exc)}
@@ -1281,8 +1526,17 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
             result['submitted'] = True
             result['time_in_force'] = 'IOC'
             result['limit_price'] = float(limit)
+            result.update(check_info)
             self.journal.finish(row["seq"], result)
             return result
+
+    @property
+    def _close_precheck(self):
+        return getattr(self._close_precheck_local, 'value', None)
+
+    @_close_precheck.setter
+    def _close_precheck(self, value):
+        self._close_precheck_local.value = value
 
     def _consume_close_precheck(self, symbol, size, side, quote):
         proof = getattr(self, '_close_precheck', None)
@@ -1306,7 +1560,7 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
         # Residual/forced exits can refresh their reference inside the user's
         # slippage cap. Profit-guarded paired exits call place_order directly
         # and keep the original group-approved protective prices.
-        with self.lock:
+        with self._close_dispatch.market(_market_base(symbol)):
             if not reduce_only:
                 raise ValueError('平仓必须使用只减仓订单')
             if not self.live_ready:
@@ -1367,6 +1621,7 @@ class ArcusExecutionAdapter(EntryPrecheckMixin):
         receipt = self._receipt(observed, self.client.ws.fills.get(str(order_id)),
                                 decimal(json.loads(row["intent"])["size"], True))
         self.journal.finish(sequence, receipt)
+        self._close_dispatch.reconciled(row['client_id'], receipt)
         self.account_reconciled(receipt.get('confirmed') is True)
         return receipt
 

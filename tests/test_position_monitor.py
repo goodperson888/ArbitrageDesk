@@ -45,6 +45,64 @@ class Reader:
 
 
 class PositionMonitorTests(unittest.TestCase):
+    def test_completed_failure_stage_survives_collection_and_recovery_without_requerying(self):
+        from src.execution.read_trace import read_phase
+        self.monitor.positions = [self.p]
+        generation = self.monitor._generation([self.p])
+        self.monitor.generations['SUI'] = generation
+        key = ('account', 'SUI', 'lighter')
+        def fail():
+            with read_phase('account_rest', 'arcus'):
+                raise httpx.ReadTimeout('secret account URL')
+        self.monitor._submit(key, generation, fail)
+        failed = self.monitor.jobs[key][0]
+        with self.assertRaises(httpx.ReadTimeout):
+            failed.result(1)
+        self.monitor._collect()
+        self.monitor._collect()  # Completed traces are no longer active.
+        ready = Future()
+        ready.set_result(dict(qty=1, fetched_at=utc_now()))
+        self.monitor.jobs[key] = ready, generation
+        self.monitor._collect()
+        self.monitor.publish()
+        payload = json.loads(self.monitor.path.read_text())
+        self.assertEqual(payload['read_task_details'], [])
+        details = payload['recent_read_failures']
+        self.assertEqual(len(details), 1)
+        self.assertEqual(details[0]['last_failed_stage'], {'stage': 'account_rest', 'venue': 'arcus'})
+        self.assertIn('ReadTimeout', details[0]['error'])
+        self.assertNotIn('secret', json.dumps(details))
+        self.assertEqual(details[0]['symbol'], 'SUI')
+        self.assertNotIn(key, self.monitor.errors)
+
+    def test_timed_out_read_reports_its_stage_and_venue_without_relaunching(self):
+        from src.execution.read_trace import read_phase
+        release, started = threading.Event(), threading.Event()
+        def read():
+            with read_phase('reference_quote_rest', 'lighter'):
+                started.set(); release.wait(2)
+            return {'bid': 99, 'ask': 101, 'updated_at': utc_now()}
+        key = ('quote', 'SUI', 'variational')
+        try:
+            self.monitor._submit(key, (), read)
+            self.assertTrue(started.wait(1))
+            future = self.monitor.jobs[key][0]
+            self.monitor.job_started[key] -= 9
+            self.monitor._collect()
+            self.monitor.publish()
+            payload = json.loads(self.monitor.path.read_text())
+            task = payload['read_task_details'][0]
+            self.assertTrue(task['timed_out'])
+            self.assertEqual(task['venue'], self.a.venue)
+            self.assertEqual(task['stages'][0]['stage'], 'reference_quote_rest')
+            failure = payload['recent_read_failures'][-1]
+            self.assertTrue(failure['timed_out'])
+            self.assertEqual(failure['stages'][0]['stage'], 'reference_quote_rest')
+            self.assertFalse(self.monitor._submit(key, (), read))
+        finally:
+            release.set()
+        future.result(1)
+
     def test_pool_exhaustion_has_bounded_fast_recovery_and_clears_diagnostics(self):
         self.monitor.positions = [self.p]
         generation = self.monitor._generation([self.p])
@@ -90,6 +148,18 @@ class PositionMonitorTests(unittest.TestCase):
         self.assertEqual(row['legs']['lighter']['account']['status'], 'pending')
         with self.assertRaises(PositionReadUnavailable):
             self.monitor.accounts('SUI')
+        self.assertIn('Arcus：等待可用连接超时（PoolTimeout）', self.monitor.entry_block_reason)
+
+    def test_account_block_reason_preserves_gateway_cause_and_clears_on_recovery(self):
+        self.monitor.positions = [self.p]
+        self.seed('account', 'variational', dict(qty=1, fetched_at=utc_now()))
+        self.seed('account', 'lighter', dict(qty=1, fetched_at=utc_now()))
+        key = ('account', 'SUI', 'variational')
+        self.monitor.errors[key] = '平台网关要求验证码验证，暂停只读请求，等待平台恢复或完成验证'
+        self.assertIn('Lighter 主网：平台网关要求验证码验证', self.monitor.entry_block_reason)
+        self.monitor.errors.pop(key)
+        self.monitor.checked(self.p)
+        self.assertIsNone(self.monitor.entry_block_reason)
 
     def test_expired_read_is_discarded_and_does_not_spawn_duplicate_or_overwrite_recovery(self):
         self.monitor.positions=[self.p]
@@ -337,6 +407,24 @@ class PositionMonitorTests(unittest.TestCase):
         self.monitor.close()
         self.assertTrue(read_position_monitor(self.monitor.path, os.getpid())['heartbeat_stale'])
 
+    def test_funding_breakdown_only_projects_existing_exit_cache(self):
+        self.monitor.positions = [self.p]
+        estimate = dict(net_pnl_usdc=1, observed_at=utc_now(), legs={
+            'variational': {'funding_usdc': -.08}, 'lighter': {'funding_usdc': .03}})
+        with patch.object(self.s, '_single_profit_estimate', return_value=estimate), \
+                patch.object(self.a, 'reconcile_funding', side_effect=AssertionError('no extra reads')), \
+                patch.object(self.b, 'reconcile_funding', side_effect=AssertionError('no extra reads')):
+            self.monitor.publish()
+        row = json.loads(self.monitor.path.read_text())['positions'][0]
+        self.assertEqual(row['exit_funding_by_leg'], {'variational': -.08, 'lighter': .03})
+        self.p.grid_cycle_id = 'cycle'
+        with patch.object(self.monitor, 'grid_estimate', return_value=estimate), \
+                patch.object(self.a, 'reconcile_funding', side_effect=AssertionError('no extra reads')), \
+                patch.object(self.b, 'reconcile_funding', side_effect=AssertionError('no extra reads')):
+            self.monitor.publish()
+        row = json.loads(self.monitor.path.read_text())['positions'][0]
+        self.assertEqual(row['exit_funding_by_leg'], {'variational': -.08, 'lighter': .03})
+
     def test_repeated_polls_keep_only_one_inflight_read_per_key(self):
         gate = threading.Event()
         self.a.account_gate = self.b.account_gate = gate
@@ -498,12 +586,17 @@ class PositionMonitorTests(unittest.TestCase):
     def test_single_validation_close_loop_also_polls_priority_monitor(self):
         self.s.reconcile_open_positions = Mock(return_value='ok')
         self.s.close_reason = Mock(return_value='价差收敛')
-        self.s.close_position = Mock(side_effect=lambda p, **kw: setattr(p, 'status', 'closed'))
+        def close(candidates, **kwargs):
+            for position, reason in candidates:
+                position.status = 'closed'
+            return {p.id: True for p, reason in candidates}
+        self.s.close_positions = Mock(side_effect=close)
         worker = ExecutionWorker(self.s, ['SUI'], self.root/'lock', self.root/'STOP', live=True)
         with patch.object(self.monitor, 'poll', wraps=self.monitor.poll) as poll:
             self.assertTrue(worker._finish_single_cycle())
         poll.assert_called_once()
-        self.s.close_position.assert_called_once_with(self.p, reason='价差收敛')
+        self.s.close_positions.assert_called_once()
+        self.assertEqual(self.s.close_positions.call_args.args[0], [(self.p, '价差收敛')])
 
     def test_grid_estimate_cannot_renew_a_quote_that_expired_during_funding_read(self):
         self.seed('grid', self.p.id, {'net_pnl_usdc': 1, 'legs': {

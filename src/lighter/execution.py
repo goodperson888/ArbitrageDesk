@@ -9,8 +9,9 @@ import json
 import math
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from types import SimpleNamespace
+from contextlib import contextmanager
 from src.common.market_data import utc_now, age_seconds
 from src.common.comparison import depth_price
 from src.execution.orders import (decimal, direction, fresh_quote, lighter_plan, unknown,
@@ -18,6 +19,9 @@ from src.execution.orders import (decimal, direction, fresh_quote, lighter_plan,
 from src.execution.precheck import EntryPrecheckMixin, account_transaction
 from src.execution.preparation import preparation_book
 from src.common.rate_limit import RateLimitGate
+from src.common.rate_limit import RateLimitError
+from src.common.request_stats import request as measure_request
+from src.execution.read_trace import read_phase
 from src.common.discovery import DiscoveryCooldown, EmptyBookError
 
 
@@ -98,6 +102,10 @@ class OfficialSDKTransport:
             raise RuntimeError('无法创建账户查询授权')
         return token
 
+    async def funding_auth(self):
+        """Create a read-only token on the signer loop; never allocate a nonce."""
+        return self.auth()
+
     async def submit(self, plan, client_index):
         await self._drain_sends(plan.get('submit_deadline_monotonic'))
         check_submit_deadline(plan.get('submit_deadline_monotonic'))
@@ -165,14 +173,15 @@ class OfficialSDKTransport:
         row = stream.order(market_id, client_index)
         if row is not None:
             return evidence(row, 'websocket', 'cached_push')
-        # Give a healthy subscription a short head start, avoiding history
-        # requests when the terminal push is already on its way. Disconnected
-        # streams add no grace delay. REST and push then race, so a slow REST
+        # Count the push head start from arming before send, including time
+        # already spent waiting for HTTP acceptance. Disconnected streams add
+        # no grace delay. REST and push then race, so a slow REST
         # response cannot hold up complete execution evidence from the socket.
-        if stream.ready:
+        grace = max(0, .075 - stream.intent_age(market_id, client_index))
+        if stream.ready and grace > 0:
             grace_started = time.monotonic()
             try:
-                row = await asyncio.wait_for(stream.wait_order(market_id, client_index), .075)
+                row = await asyncio.wait_for(stream.wait_order(market_id, client_index), grace)
                 grace_ms = (time.monotonic() - grace_started) * 1000
                 if row is not None:
                     return evidence(row, 'websocket', 'grace_push')
@@ -215,6 +224,30 @@ class OfficialSDKTransport:
                     task.cancel()
             await asyncio.gather(rest, pushed, return_exceptions=True)
 
+    async def wait_order_push(self, market_id, client_index, timeout):
+        """Use the existing poll interval to listen locally; never query REST."""
+        started = time.monotonic()
+        stream = self.order_stream
+        ready = bool(stream is not None and stream.ready)
+        if stream is not None:
+            row = stream.order(market_id, client_index)
+            if row is None and ready:
+                try:
+                    row = await asyncio.wait_for(stream.wait_order(market_id, client_index), timeout)
+                except asyncio.TimeoutError:
+                    pass
+            if row is not None:
+                return dict(row, _receipt_diagnostics=dict(
+                    receipt_source='websocket', receipt_path='retry_push',
+                    receipt_lookup_ms=round((time.monotonic() - started) * 1000, 3),
+                    receipt_ws_ready=ready, receipt_rest_started=False, receipt_ws_grace_ms=0.0))
+        # A disconnect or unsupported intent cannot turn a poll into a busy
+        # loop. Keep the original REST cadence when there is no usable push.
+        remaining = timeout - (time.monotonic() - started)
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+        return None
+
     async def _find_order_rest(self, market_id, client_index):
         gate = getattr(self, 'rate_limit', None)
         if isinstance(gate, RateLimitGate):
@@ -228,6 +261,11 @@ class OfficialSDKTransport:
                 gate.reject(SimpleNamespace(status_code=429, headers=getattr(exc, 'headers', None) or {}))
             raise
 
+    async def _sdk_read(self, name, pending):
+        gate = getattr(self, 'rate_limit', None)
+        with measure_request(getattr(gate, 'path', None), name, source='sdk_call'):
+            return await pending
+
     async def _read_order_history(self, market_id, client_index):
         token = self.auth()
         # IOC orders normally land in inactive history. Query that first and
@@ -239,24 +277,24 @@ class OfficialSDKTransport:
                     'market_id': market_id, 'limit': 100, '_request_timeout': 5.0}
             if cursor:
                 args['cursor'] = cursor
-            page = as_dict(await self.sdk.order_api.account_inactive_orders(**args))
+            page = as_dict(await self._sdk_read('inactive_orders', self.sdk.order_api.account_inactive_orders(**args)))
             for order in page.get('orders', []):
                 if order.get('client_order_index') == client_index:
                     return order
             cursor = page.get('next_cursor')
             if not cursor:
                 break
-        active = as_dict(await self.sdk.order_api.account_active_orders(
-            authorization=token, account_index=self.account_index, market_id=market_id, _request_timeout=5.0))
+        active = as_dict(await self._sdk_read('active_orders', self.sdk.order_api.account_active_orders(
+            authorization=token, account_index=self.account_index, market_id=market_id, _request_timeout=5.0)))
         for order in active.get('orders', []):
             if order.get('client_order_index') == client_index:
                 return order
         return None
 
     async def active_orders(self, market_id=None):
-        data = as_dict(await self.sdk.order_api.account_active_orders(
+        data = as_dict(await self._sdk_read('active_orders', self.sdk.order_api.account_active_orders(
             authorization=self.auth(), account_index=self.account_index,
-            market_id=market_id, _request_timeout=5.0))
+            market_id=market_id, _request_timeout=5.0)))
         if data.get('code') != 200 or not isinstance(data.get('orders'), list):
             raise RuntimeError('未确认活动订单')
         return data['orders']
@@ -276,7 +314,7 @@ class OfficialSDKTransport:
                         authorization=token, _request_timeout=5.0)
             if cursor:
                 args['cursor'] = cursor
-            page = as_dict(await self.sdk.order_api.account_inactive_orders(**args))
+            page = as_dict(await self._sdk_read('inactive_orders', self.sdk.order_api.account_inactive_orders(**args)))
             if page.get('code', 200) != 200 or not isinstance(page.get('orders'), list):
                 raise RuntimeError('历史订单分页未返回完整数据')
             result.extend(page['orders'])
@@ -294,7 +332,7 @@ class OfficialSDKTransport:
                         authorization=token, _request_timeout=5.0)
             if cursor:
                 args['cursor'] = cursor
-            page = as_dict(await self.sdk.order_api.trades(**args))
+            page = as_dict(await self._sdk_read('trades', self.sdk.order_api.trades(**args)))
             result.extend(page.get('trades', []))
             cursor = page.get('next_cursor')
             if not cursor:
@@ -302,20 +340,26 @@ class OfficialSDKTransport:
         raise RuntimeError('成交分页未完整读取')
 
     async def position_funding(self, market_id, start_timestamp_ms, end_timestamp_ms, max_pages=20):
-        """Read authenticated funding settlements for one account/market."""
+        """Read authenticated funding settlements for one account's markets."""
+        market_ids = ([int(i) for i in market_id] if isinstance(market_id, (list, tuple))
+                      else [int(market_id)])
         account_api = getattr(self.sdk, 'account_api', None)
         if account_api is None:
             import lighter
             account_api = lighter.AccountApi(self.sdk.api_client)
         result, cursor = [], None
+        deadline = time.monotonic() + 2.5
         for _ in range(max(1, min(int(max_pages), 20))):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('资金费读取超时，等待后台重试')
             args = dict(account_index=self.account_index, limit=100,
-                        authorization=self.auth(), market_ids=[int(market_id)],
+                        authorization=self.auth(), market_ids=market_ids,
                         start_timestamp=int(start_timestamp_ms),
-                        end_timestamp=int(end_timestamp_ms), _request_timeout=5.0)
+                        end_timestamp=int(end_timestamp_ms), _request_timeout=min(2.5, remaining))
             if cursor:
                 args['cursor'] = cursor
-            page = as_dict(await account_api.position_funding(**args))
+            page = as_dict(await self._sdk_read('position_funding', account_api.position_funding(**args)))
             if page.get('code', 200) != 200 or not isinstance(page.get('position_fundings'), list):
                 raise RuntimeError('资金费分页未返回完整数据')
             result.extend(page['position_fundings'])
@@ -339,7 +383,8 @@ class OfficialSDKTransport:
 
 class SDKLoop:
     """One loop/thread for the SDK session and serial nonce allocation."""
-    def __init__(self, transport_factory):
+    def __init__(self, transport_factory, read_gateway=None):
+        self.read_gateway = read_gateway
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.thread.start()
@@ -356,20 +401,33 @@ class SDKLoop:
             raise
 
     def call(self, name, *args):
+        read_gateway = getattr(self, 'read_gateway', None)
+        readonly = name in ('active_orders', 'inactive_orders', 'trades', 'position_funding')
+        if read_gateway is not None and readonly:
+            read_gateway.check()
         gate = getattr(self.transport, 'rate_limit', None)
         if isinstance(gate, RateLimitGate) and name in (
                 'active_orders', 'inactive_orders', 'trades', 'position_funding'):
             gate.check()
         future = asyncio.run_coroutine_threadsafe(getattr(self.transport, name)(*args), self.loop)
         try:
-            return future.result(30)
-        except TimeoutError:
+            return future.result(3 if name == 'position_funding' else 2 if name == 'funding_auth' else 30)
+        except (TimeoutError, FutureTimeoutError):
             future.cancel()
             raise
+
         except Exception as exc:
+            if read_gateway is not None and readonly:
+                read_gateway.reject(getattr(exc, 'status', None), getattr(exc, 'headers', None), name)
             if isinstance(gate, RateLimitGate) and getattr(exc, 'status', None) == 429:
                 gate.reject(SimpleNamespace(status_code=429, headers=getattr(exc, 'headers', None) or {}))
             raise
+
+    def wait_for_order_push(self, market_id, client_index, timeout):
+        if callable(getattr(self.transport, 'wait_order_push', None)):
+            return self.call('wait_order_push', market_id, client_index, timeout)
+        time.sleep(timeout)
+        return None
 
     def close(self):
         try:
@@ -423,9 +481,11 @@ def terminal_receipt(order, plan, account_index, client_index, trades):
                 fees = None
     if trade_size != filled:
         fees = None
+    from src.execution.receipt_diagnostics import lighter_order_diagnostics
     return {'success': filled > 0, 'confirmed': True,
             'status': 'filled' if filled == decimal(plan['size']) else 'partial' if filled else 'canceled',
             'platform_status': status,
+            **lighter_order_diagnostics(status, plan['limit_price']),
             'filled_size': float(filled), 'average_price': float(price) if price else None,
             'order_id': str(order['order_id']), 'fees_usdc': fees,
             'fee_fields_observed': fee_fields_observed,
@@ -447,6 +507,8 @@ class LighterExecutionAdapter(EntryPrecheckMixin):
         self.account_index, self.enabled, self.poll_seconds = int(account_index), enabled, poll_seconds
         self.venue = venue
         self.lock = threading.RLock()
+        from src.execution.close_dispatch import CloseDispatch
+        self._close_dispatch = CloseDispatch(self.lock)
         # A leverage setting is account-level configuration, not an order
         # field.  Reuse a confirmed setting during one worker session instead
         # of doing an account read and signed transaction for every order.
@@ -461,6 +523,13 @@ class LighterExecutionAdapter(EntryPrecheckMixin):
         self._reference_lock = threading.Lock()
         self.discovery_supported_symbols = None
         self._discovery_cooldown = DiscoveryCooldown('Lighter RH' if venue == 'lighter_rh' else 'Lighter')
+        from src.execution.shared_account_read import SharedAccountRead
+        self._monitor_account_reads = SharedAccountRead()
+
+    @contextmanager
+    def account_mutation(self):
+        with self._monitor_account_reads.mutation(), super().account_mutation() as mutation:
+            yield mutation
 
     def start_reference_feed(self, symbols):
         """Warm a public stream only when an execution worker is started."""
@@ -579,6 +648,10 @@ class LighterExecutionAdapter(EntryPrecheckMixin):
                         'source', 'received_at', 'exchange_at', 'time_basis', 'market_id',
                         'offset', 'nonce') if key in book})
 
+    def cached_funding_forecast(self, symbol):
+        feed = self._reference_feed
+        return feed.funding_snapshot(symbol) if feed is not None else None
+
     def history_orders(self, symbol, limit=100, max_pages=10):
         """Return authenticated inactive orders for an explicit audit call."""
         market, _ = self.public.get_market(symbol)
@@ -590,17 +663,29 @@ class LighterExecutionAdapter(EntryPrecheckMixin):
         This is deliberately read-only.  An incomplete response stays
         unknown so the coordinator keeps the accounting-pending state.
         """
-        market, _ = self.public.get_market(symbol)
+        with read_phase('market_catalog', self.venue):
+            market, _ = self.public.get_market(symbol, request_timeout=2., identity_only=True)
         start_ms, end_ms = int(start_time.timestamp() * 1000), int(end_time.timestamp() * 1000)
         rows = None
         try:
-            result = self.bridge.call('position_funding', int(market['market_id']), start_ms, end_ms)
+            with read_phase('funding_sdk', self.venue):
+                result = self.bridge.call('position_funding', int(market['market_id']), start_ms, end_ms)
             if isinstance(result, list):
                 rows = result
-        except Exception:
+        except RateLimitError:
+            raise
+        except Exception as exc:
+            if getattr(exc, 'status', None) is not None:
+                raise  # Never bypass an exchange rejection with another transport.
             rows = None
         if rows is None and hasattr(self.public, 'get_position_funding'):
-            result = self.public.get_position_funding(symbol, start_ms, end_ms)
+            with read_phase('funding_authorization', self.venue):
+                authorization = self.bridge.call('funding_auth')
+                if not isinstance(authorization, str) or not authorization:
+                    raise ValueError('资金费账户查询授权不可用')
+            with read_phase('funding_rest', self.venue):
+                result = self.public.get_position_funding(symbol, start_ms, end_ms,
+                    authorization=authorization, market_id=int(market['market_id']))
             if result.get('complete') is not True:
                 return None
             rows = result.get('rows', [])
@@ -621,6 +706,58 @@ class LighterExecutionAdapter(EntryPrecheckMixin):
         return {'complete': True, 'venue': self.venue, 'symbol': symbol,
                 'market_id': int(market['market_id']), 'funding_usdc': float(total),
                 'rows': safe_rows, 'observed_at': fetched_at}
+
+    def reconcile_funding_batch(self, requests):
+        """One authenticated page sequence per account; split by market/window.
+
+        An exchange rejection is returned to the scheduler without issuing
+        individual fallback requests and multiplying a blocked account's load.
+        """
+        from src.execution.funding_cache import row_time, row_total
+        markets = []
+        with read_phase('market_catalog', self.venue):
+            for symbol, start, end in requests:
+                market, _ = self.public.get_market(symbol, request_timeout=2., identity_only=True)
+                markets.append(int(market['market_id']))
+        start_ms = min(int(start.timestamp()*1000) for _, start, _ in requests)
+        end_ms = max(int(end.timestamp()*1000) for _, _, end in requests)
+        market_ids = sorted(set(markets))
+        try:
+            with read_phase('funding_sdk', self.venue):
+                rows = self.bridge.call('position_funding', market_ids, start_ms, end_ms)
+        except RateLimitError:
+            raise
+        except Exception as exc:
+            if getattr(exc, 'status', None) is not None:
+                raise
+            with read_phase('funding_authorization', self.venue):
+                authorization = self.bridge.call('funding_auth')
+                if not isinstance(authorization, str) or not authorization:
+                    raise ValueError('资金费账户查询授权不可用')
+            with read_phase('funding_rest', self.venue):
+                fallback = self.public.get_position_funding(requests[0][0], start_ms, end_ms,
+                    authorization=authorization, market_id=market_ids)
+            if fallback.get('complete') is not True:
+                raise ValueError('批量资金费流水缺失')
+            rows = fallback.get('rows')
+        if not isinstance(rows, list):
+            raise ValueError('批量资金费流水缺失')
+        safe_rows = []
+        for row in rows:
+            if not isinstance(row, dict) or str(row.get('market_id')) not in {str(i) for i in markets}:
+                raise ValueError('资金费流水合约不匹配')
+            at = row_time(row, self.venue)
+            if not start_ms/1000 <= at <= end_ms/1000:
+                raise ValueError('资金费流水超出查询范围')
+            safe_rows.append({k: row.get(k) for k in ('timestamp', 'market_id', 'funding_id',
+                'change', 'rate', 'position_size', 'position_side')})
+        observed_at, result = utc_now(), []
+        for (symbol, start, end), market_id in zip(requests, markets):
+            selected = [row for row in safe_rows if str(row['market_id']) == str(market_id)
+                        and start.timestamp() <= row_time(row, self.venue) <= end.timestamp()]
+            result.append(dict(complete=True, venue=self.venue, symbol=symbol, market_id=market_id,
+                funding_usdc=row_total(selected, self.venue), rows=selected, observed_at=observed_at))
+        return result
 
     def order_constraints(self, symbol):
         """Return current venue minimums used by the pair planner."""
@@ -813,10 +950,33 @@ class LighterExecutionAdapter(EntryPrecheckMixin):
     def entry_available_balance(state):
         return state['account']['available_balance']
 
+    def entry_margin(self, symbol, account_state, *, market=None):
+        from src.execution.entry_margin import EntryMargin, margin_fraction
+        market = market if market is not None else self.public.get_market(symbol)[0]
+        rows = [row for row in account_state['account']['positions']
+                if str(row.get('market_id')) == str(market['market_id'])]
+        if len(rows) > 1:
+            raise ValueError('Lighter 账户市场设置重复，需核对')
+        if rows:
+            row = rows[0]
+            # Available balance is account-wide cross collateral. Isolated
+            # buying power is not inferred from that figure or target leverage.
+            if str(row.get('margin_mode')) != '0':
+                return EntryMargin()
+            fraction = margin_fraction(row.get('initial_margin_fraction'), scale=100)
+            source = 'account_initial_margin'
+        else:
+            fraction = margin_fraction(market.get('default_initial_margin_fraction'), scale=10000)
+            source = 'market_default_initial_margin'
+        minimum = margin_fraction(market.get('min_initial_margin_fraction'), scale=10000)
+        if market.get('min_initial_margin_fraction') not in (None, ''):
+            fraction = max(fraction, minimum)
+        return EntryMargin(fraction, source=source if fraction < 1 else 'one_x_fallback')
+
     def read_entry_account_state(self):
         with ThreadPoolExecutor(max_workers=2) as pool:
             account_future = pool.submit(self.public.client.get, '/api/v1/account',
-                {'by': 'index', 'value': self.account_index}, 0)
+                {'by': 'index', 'value': self.account_index, 'active_only': False}, 0)
             # Official SDK: market_id=None returns orders for ALL markets.
             orders_future = pool.submit(self.bridge.call, 'active_orders', None)
             data, _ = account_future.result()
@@ -865,7 +1025,8 @@ class LighterExecutionAdapter(EntryPrecheckMixin):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 account_future = pool.submit(
                     self.public.client.get, '/api/v1/account',
-                    {'by': 'index', 'value': self.account_index}, 0)
+                    {'by': 'index', 'value': self.account_index,
+                     **({'active_only': False} if not reduce_only else {})}, 0)
                 active_future = pool.submit(self.bridge.call, 'active_orders', market['market_id'])
                 data, _ = account_future.result()
                 active_orders = active_future.result()
@@ -893,9 +1054,9 @@ class LighterExecutionAdapter(EntryPrecheckMixin):
             signed = (abs(decimal(positions[0]['position'])) *
                       (1 if int(positions[0]['sign']) > 0 else -1)) if positions else 0
             self.validate_entry_position(symbol, signed, side)
-            # Conservative 1x collateral requirement until leverage/margin verification.
-            if self.entry_capital_balance(account['available_balance'], symbol, side) < quantity_decimal * market_price:
-                raise ValueError('可用保证金不足以覆盖保守的一倍名义金额')
+            margin = self.entry_margin(symbol, {'account': account}, market=market)
+            if self.entry_capital_balance(account['available_balance'], symbol, side) < margin.required(quantity_decimal * market_price):
+                raise ValueError('可用保证金不足以覆盖本次开仓需求')
             return {'available_balance': str(account['available_balance']),
                     'min_base_amount': str(min_base), 'min_quote_amount': str(min_quote)}
 
@@ -914,6 +1075,15 @@ class LighterExecutionAdapter(EntryPrecheckMixin):
             raise ValueError('Lighter 当前账户未确认空仓且无挂单')
         return True
 
+    def monitor_position_snapshot(self, symbol):
+        """Project a shared full-account read; never renew its receipt time."""
+        with read_phase('market_catalog', self.venue):
+            market, _ = self.public.get_market(symbol, request_timeout=2., identity_only=True)
+        with read_phase('account_rest', self.venue):
+            data, fetched_at = self._monitor_account_reads.read(lambda: self.public.client.get(
+                '/api/v1/account', {'by': 'index', 'value': self.account_index}, ttl=0, request_timeout=3))
+        return self._project_position(data, fetched_at, market['market_id'])
+
     def position_snapshot(self, symbol):
         """Return a fresh, signed-account position snapshot for reconciliation.
 
@@ -921,15 +1091,56 @@ class LighterExecutionAdapter(EntryPrecheckMixin):
         needs to distinguish a manually closed leg from a still-open or
         mismatched leg before it sends any reduce-only order.
         """
+        with read_phase('market_catalog', self.venue):
+            market, _ = self.public.get_market(symbol, request_timeout=2., identity_only=True)
+        with read_phase('account_rest', self.venue):
+            data, fetched_at = self.public.client.get(
+                '/api/v1/account', {'by': 'index', 'value': self.account_index}, ttl=0, request_timeout=3)
+        return self._project_position(data, fetched_at, market['market_id'])
+
+    def prepare_close_retry(self, symbol, side, size, *, reuse_account=False):
+        from src.execution.account_evidence import AccountEvidence
+        close_side = 'sell' if direction(side) == 'buy' else 'buy'
+        proof = AccountEvidence(self, symbol, size, close_side)
         market, _ = self.public.get_market(symbol)
-        data, fetched_at = self.public.client.get(
-            '/api/v1/account', {'by': 'index', 'value': self.account_index}, ttl=0, request_timeout=3)
+        cache = getattr(self, '_account_snapshot_cache', None)
+        cached = cache.get() if reuse_account and cache is not None else None
+        if cached is not None:
+            # Preserve the full snapshot's original lifetime. The proof, not
+            # a new wall-clock timestamp, authorizes reuse of this read.
+            proof.deadline = min(proof.deadline, cached[1] + cache.max_age)
+            data, fetched_at = {'accounts': [cached[0]['account']]}, None
+            active = cached[0]['orders']
+        else:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                account = pool.submit(self.public.client.get, '/api/v1/account',
+                    {'by': 'index', 'value': self.account_index}, 0)
+                orders = pool.submit(self.bridge.call, 'active_orders', market['market_id'])
+                data, fetched_at = account.result()
+                active = orders.result()
+        snapshot = self._project_position(data, fetched_at, market['market_id'])
+        matches = [a for a in data['accounts'] if a.get('account_index') == self.account_index]
+        self.validate_order(symbol, size, reduce_only=True, side=close_side,
+                            account_state={'account': matches[0], 'orders': active})
+        if not proof.current(self, symbol, size, close_side):
+            raise ValueError('账户读取期间状态已变化，请重新核对')
+        return snapshot, proof
+
+    def _project_position(self, data, fetched_at, market_id):
+        if not isinstance(data, dict) or not isinstance(data.get('accounts'), list):
+            raise ValueError('Lighter 账户持仓集合缺失')
+        if any(not isinstance(account, dict) for account in data['accounts']):
+            raise ValueError('Lighter 账户身份未确认')
         matches = [account for account in data.get('accounts', [])
                    if account.get('account_index') == self.account_index]
         if len(matches) != 1:
             raise ValueError('Lighter 账户身份未确认')
-        positions = [row for row in matches[0].get('positions', [])
-                     if row.get('market_id') == market['market_id']]
+        if not isinstance(matches[0].get('positions'), list):
+            raise ValueError('Lighter 账户持仓集合缺失')
+        if any(not isinstance(row, dict) or 'market_id' not in row or 'position' not in row
+               for row in matches[0]['positions']):
+            raise ValueError('Lighter 账户持仓集合缺失')
+        positions = [row for row in matches[0]['positions'] if row.get('market_id') == market_id]
         non_zero = []
         for row in positions:
             try:
@@ -951,6 +1162,9 @@ class LighterExecutionAdapter(EntryPrecheckMixin):
         result['fetched_at'] = fetched_at
         return result
 
+    from src.execution.entry_scheduler import grouped_entry_submission
+
+    @grouped_entry_submission
     def place_order(self, symbol, side, size, price, slippage_bps, client_order_id, quote, reduce_only=False):
         if not self.live_ready:
             return {'success': False, 'confirmed': True, 'status': 'rejected', 'filled_size': 0, 'error': self.live_blocker}
@@ -963,7 +1177,9 @@ class LighterExecutionAdapter(EntryPrecheckMixin):
         except ValueError as exc:
             return {'success': False, 'confirmed': True, 'status': 'rejected',
                     'filled_size': 0, 'error': '提交前报价校验失败，未发送订单：' + str(exc)}
-        with self.lock:
+        from src.execution.entry_scheduler import current_entry
+        grouped_entry = current_entry() is not None and not reduce_only
+        with (self._close_dispatch.market(symbol) if reduce_only or grouped_entry else self.lock):
             normalized_side = direction(side)
             if decimal(price) != decimal(quote['ask' if normalized_side == 'buy' else 'bid']):
                 raise ValueError('价格与本次报价不符')
@@ -973,44 +1189,84 @@ class LighterExecutionAdapter(EntryPrecheckMixin):
             except ValueError as exc:
                 return {'success': False, 'confirmed': True, 'status': 'rejected',
                         'filled_size': 0, 'error': '提交前订单参数校验失败，未发送订单：' + str(exc)}
-            row, new = self.journal.reserve(self.venue, self.account_index, client_order_id, plan)
+            row, new = self.journal.reserve(self.venue, self.account_index, client_order_id, plan,
+                **({'accepted_client_ids': self._close_dispatch.accepted_entries()} if grouped_entry else {}))
             if not new:
                 return json.loads(row['result']) if row['result'] else unknown('提交意图已存在，禁止重发')
             index = int.from_bytes(hashlib.sha256((str(self.account_index)+':'+client_order_id).encode()).digest()[:6], 'big')
+            check_started = time.monotonic()
+            check_source = 'fresh'
             try:
-                if not self.consume_entry_precheck(symbol, size, normalized_side, quote, reduce_only):
+                from src.execution.account_evidence import consume_close_evidence
+                if reduce_only and consume_close_evidence(self, symbol, size, normalized_side):
+                    check_source = 'reused_close'
+                elif self.consume_entry_precheck(symbol, size, normalized_side, quote, reduce_only):
+                    check_source = 'reused_entry'
+                else:
                     self.validate_order(symbol, size, reduce_only, side)
                 fresh_quote(quote, symbol, size)
-            except Exception:
+            except Exception as exc:
                 result = {'success': False, 'confirmed': True, 'status': 'rejected', 'filled_size': 0,
-                          'error': '提交前账户检查失败，未发送订单'}
+                          'submitted': False, 'error': '提交前账户检查失败，未发送订单：' + str(exc)}
+                result.update(account_check_ms=round((time.monotonic()-check_started)*1000, 3),
+                              account_check_source=check_source)
                 self.journal.finish(row['seq'], result)
                 return result
-            with self.account_mutation() as mutation:
+            check_info = dict(account_check_ms=round((time.monotonic()-check_started)*1000, 3),
+                              account_check_source=check_source)
+            from src.execution.close_dispatch import CloseDispatchBlocked
+            dispatch = None
+            try:
+                from src.execution.entry_scheduler import entry_submission_for
+                def validate_send():
+                    fresh_quote(quote, symbol, size)
+                    if reduce_only:
+                        from src.execution.account_evidence import recheck_close_evidence
+                        recheck_close_evidence(self, symbol, size, normalized_side)
+                dispatch = entry_submission_for(self) or self._close_dispatch.submission(client_order_id,
+                    validate=validate_send)
+                dispatch.__enter__()
+                dispatch.recheck()
+            except (CloseDispatchBlocked, ValueError) as exc:
+                if dispatch is not None:
+                    dispatch.release()
+                result = {'confirmed': True, 'status': 'rejected', 'filled_size': 0,
+                          'submitted': False, 'error': str(exc)}
+                self.journal.finish(row['seq'], result)
+                return result
+            with dispatch, self.account_mutation() as mutation:
                 try:
                     if quote.get('submit_deadline_monotonic') is not None:
                         plan = dict(plan, submit_deadline_monotonic=quote['submit_deadline_monotonic'])
                     with self.transport_stage('Lighter 签名发送', symbol):
-                        self.bridge.call('submit', plan, index)
+                        dispatch.sending()
+                        accepted = self.bridge.call('submit', plan, index)
+                        if accepted.get('accepted') is True or accepted.get('terminal_observed') is True:
+                            dispatch.accepted()
                 except SubmissionWindowExpired as exc:
                     result = {'success': False, 'confirmed': True, 'status': 'rejected',
                               'filled_size': 0, 'submitted': False, 'error': str(exc)}
                     mutation['confirmed'] = True
                     self.journal.finish(row['seq'], result)
+                    dispatch.complete(result)
                     return result
                 except Exception:
                     pass  # Timeout may have landed; query, never submit again.
                 with self.transport_stage('Lighter 成交回执查询', symbol):
                     result = self._reconcile(plan, index)
                 mutation['confirmed'] = result.get('confirmed') is True
+                result.update(check_info)
                 self.journal.finish(row['seq'], result)
+                dispatch.complete(result)
                 return result
 
     def _reconcile(self, plan, index):
         deadline = time.monotonic() + self.poll_seconds
+        order = None
         while True:
             try:
-                order = self.bridge.call('find_order', plan['market_index'], index)
+                if order is None:
+                    order = self.bridge.call('find_order', plan['market_index'], index)
                 if order:
                     # Filled quantity/price are authenticated order-history
                     # facts. For our IOC orders, a verified zero taker fee
@@ -1021,13 +1277,11 @@ class LighterExecutionAdapter(EntryPrecheckMixin):
                         return {**receipt, 'fees_usdc': 0.0, 'fees_verified': True,
                                 'fee_basis': '账户已核验 Taker 0 bps；IOC 订单终态核验' if receipt['filled_size'] else '零成交终态'}
                     if receipt is None:
-                        if time.monotonic() >= deadline:
-                            return unknown('等待订单终态超时，需核对，未重发')
-                        time.sleep(.25)
-                        continue
-                    trades = self.bridge.call('trades', plan['market_index'], order['order_index'])
-                    receipt = terminal_receipt(order, plan, self.account_index, index, trades)
-                    if receipt:
+                        order = None
+                    else:
+                        trades = self.bridge.call('trades', plan['market_index'], order['order_index'])
+                        receipt = terminal_receipt(order, plan, self.account_index, index, trades)
+                    if receipt is not None:
                         # The public trades endpoint currently omits the
                         # taker/maker fee fields on some deployments.  A
                         # freshly verified account-level zero-taker-fee proof
@@ -1044,7 +1298,18 @@ class LighterExecutionAdapter(EntryPrecheckMixin):
                 return unknown('订单或费用查询未通过核对')
             if time.monotonic() >= deadline:
                 return unknown('等待订单终态超时，需核对，未重发')
-            time.sleep(.25)
+            delay = min(.25, max(0, deadline - time.monotonic()))
+            wait_push = getattr(type(self.bridge), 'wait_for_order_push', None)
+            if callable(wait_push):
+                try:
+                    order = wait_push(self.bridge, plan['market_index'], index, delay)
+                except Exception:
+                    return unknown('订单推送查询未通过核对')
+            else:
+                time.sleep(delay)
+                order = None
+            if order is None and time.monotonic() >= deadline:
+                return unknown('等待订单终态超时，需核对，未重发')
 
     def reconcile_order(self, sequence):
         """Read-only recovery by durable intent, including after a process restart."""
@@ -1056,6 +1321,7 @@ class LighterExecutionAdapter(EntryPrecheckMixin):
         with self.lock:
             result = self._reconcile(plan, index)
             self.journal.finish(sequence, result)
+            self._close_dispatch.reconciled(row['client_id'], result)
             self.account_reconciled(result.get('confirmed') is True)
         return result
 
