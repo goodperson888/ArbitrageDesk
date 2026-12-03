@@ -1,4 +1,5 @@
 """Read-only accounting evidence. Missing fees or pagination are never zero."""
+from contextlib import closing
 from collections import defaultdict
 from decimal import Decimal
 from datetime import datetime
@@ -79,7 +80,7 @@ def journal_fees(path, orders):
     if not path.exists():
         return
     index = {(o['venue'], o['order_id']): o for o in orders}
-    with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=10) as db:
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as db, db:
         for venue, intent_text, result_text in db.execute('SELECT venue,intent,result FROM orders'):
             receipt = json.loads(result_text or '{}')
             order = index.get((venue, str(receipt.get('order_id') or '')))

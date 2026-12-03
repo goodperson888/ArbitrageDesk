@@ -1,4 +1,5 @@
 """Bounded caches for durable history projections, never for live marks."""
+from contextlib import closing
 import sqlite3
 import threading
 from collections import OrderedDict
@@ -27,7 +28,7 @@ def evidence_version(data_dir):
     receipts = None
     if path.exists():
         try:
-            with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=.2) as db:
+            with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=.2)) as db, db:
                 receipts = (path.stat().st_ino, tuple(
                     db.execute('SELECT MAX(id) FROM events WHERE event=?', (event,)).fetchone()[0]
                     for event in ('entry_receipt','close_receipt','closed_pending_funding')))

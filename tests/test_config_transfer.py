@@ -200,7 +200,16 @@ class ConfigTransferTests(unittest.TestCase):
         with closing(sqlite3.connect(data/'execution_orders.sqlite')) as db, db:
             db.execute('CREATE TABLE orders(state TEXT)')
             db.execute("INSERT INTO orders VALUES('unknown')")
-        self.assertTrue(transfer.pending_state(self.root))
+        opened, connect = [], sqlite3.connect
+        def capture(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            opened.append(connection)
+            return connection
+        with patch('src.web.config_transfer.sqlite3.connect', side_effect=capture):
+            self.assertTrue(transfer.pending_state(self.root))
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            opened[0].execute('SELECT 1')
 
     def test_recursive_yaml_is_bounded_and_state_records_never_export(self):
         (self.root/'data').mkdir()

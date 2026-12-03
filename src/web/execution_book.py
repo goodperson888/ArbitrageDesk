@@ -1,4 +1,5 @@
 """Read-only aggregation of persisted executions and unmatched fill receipts."""
+from contextlib import closing
 import json
 import math
 import sqlite3
@@ -148,7 +149,7 @@ def unmatched_fills(data_dir, books, venues=None):
     if not path.exists():
         return []
     rows = []
-    with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=10) as db:
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as db, db:
         for seq, venue, client_id, intent_text, receipt_text in db.execute(
                 'SELECT seq,venue,client_id,intent,result FROM orders ORDER BY seq DESC'):
             if venues and venue not in venues:

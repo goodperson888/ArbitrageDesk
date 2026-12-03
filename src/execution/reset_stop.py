@@ -1,4 +1,5 @@
 """Explicit stop reset; preserve unresolved trading state and concurrent stops."""
+from contextlib import closing
 import json
 import sqlite3
 from src.common import file_lock as fcntl
@@ -34,7 +35,7 @@ def reconcile_unknown_orders(root, venues):
     if not journal.exists():
         return 0
     changed = 0
-    with sqlite3.connect(str(journal), timeout=10) as db:
+    with closing(sqlite3.connect(str(journal), timeout=10)) as db, db:
         rows = db.execute(
             "SELECT seq, result FROM orders WHERE venue IN ({}) AND state='unknown'".format(
                 ','.join('?' for _ in names)), names).fetchall()
@@ -72,7 +73,7 @@ def reset_stop(root, verify_accounts, reconcile_orders=None):
             reconcile_orders()
         journal = root/'data/execution_orders.sqlite'
         if journal.exists():
-            with sqlite3.connect(journal.as_uri()+'?mode=ro', uri=True) as db:
+            with closing(sqlite3.connect(journal.as_uri()+'?mode=ro', uri=True)) as db, db:
                 if db.execute("SELECT 1 FROM orders WHERE state != 'terminal' LIMIT 1").fetchone():
                     raise ValueError('存在未核对订单；请先核对成交回执')
         with stop_guard(root):

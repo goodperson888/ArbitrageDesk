@@ -3,6 +3,7 @@ import json
 import sqlite3
 import threading
 import time
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
 
@@ -15,8 +16,10 @@ class HistoryStore:
             db.execute('CREATE INDEX IF NOT EXISTS idx_observations_ts ON observations(ts)')
         self.last_cleanup = 0
 
+    @contextmanager
     def _connect(self):
-        return sqlite3.connect(self.path, timeout=5)
+        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+            yield db
 
     def append(self, symbol, payload):
         now = int(time.time())

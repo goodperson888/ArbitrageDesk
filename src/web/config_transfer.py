@@ -1,4 +1,5 @@
 """User-triggered, encrypted configuration migration. No exchange requests."""
+from contextlib import closing
 import base64
 import copy
 import hashlib
@@ -260,7 +261,7 @@ def pending_state(root):
         if path.exists():
             if path.is_symlink() or path.parent.is_symlink():
                 return True
-            with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1) as db:
+            with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as db, db:
                 if db.execute("SELECT 1 FROM orders WHERE state IN ('submitting','unknown') LIMIT 1").fetchone():
                     return True
         return False

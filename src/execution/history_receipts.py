@@ -1,4 +1,5 @@
 """Reuse durable, confirmed fills when an account history endpoint is down."""
+from contextlib import closing
 import json
 import math
 import sqlite3
@@ -12,7 +13,7 @@ def historical_market_id(path, venue, account, symbol):
     if not Path(path).exists():
         return None
     ids = set()
-    with sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=5) as db:
+    with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=5)) as db, db:
         for (text,) in db.execute('SELECT intent FROM orders WHERE venue=? AND account=?', (venue, str(account))):
             intent = json.loads(text)
             value = intent.get('market_index')
@@ -29,14 +30,14 @@ def receipt_evidence(data_dir):
     if not journal.exists() or not events.exists():
         return []
     observed = {}
-    with sqlite3.connect(events.resolve().as_uri() + '?mode=ro', uri=True, timeout=5) as db:
+    with closing(sqlite3.connect(events.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)) as db, db:
         for at, detail in db.execute("SELECT timestamp,detail FROM events WHERE event IN ('entry_receipt','close_receipt') ORDER BY id"):
             row = json.loads(detail)
             key = (row.get('venue'), str(row.get('order_id') or ''))
             if row.get('position_id') and row.get('filled_size', 0) > 0:
                 observed.setdefault(key, timestamp(at))
     result = []
-    with sqlite3.connect(journal.resolve().as_uri() + '?mode=ro', uri=True, timeout=5) as db:
+    with closing(sqlite3.connect(journal.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)) as db, db:
         for venue, client_id, intent_text, receipt_text in db.execute('SELECT venue,client_id,intent,result FROM orders'):
             intent, receipt = json.loads(intent_text), json.loads(receipt_text or '{}')
             at = observed.get((venue, str(receipt.get('order_id') or '')))

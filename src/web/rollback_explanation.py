@@ -1,4 +1,5 @@
 """Explain entry rollbacks from local evidence, without exchange requests."""
+from contextlib import closing
 import json
 import math
 import sqlite3
@@ -290,7 +291,7 @@ def attach_rollback_explanations(overview, data_dir):
     order_path = data_dir / 'execution_orders.sqlite'
     # Batched, read-only local reads; independent of the events page and REST limits.
     if event_path.exists():
-        with sqlite3.connect(event_path.resolve().as_uri() + '?mode=ro', uri=True, timeout=2) as db:
+        with closing(sqlite3.connect(event_path.resolve().as_uri() + '?mode=ro', uri=True, timeout=2)) as db, db:
             for start in range(0, len(rows), 150):
                 batch = rows[start:start + 150]
                 ids = [r['id'] for r in batch]
@@ -317,7 +318,7 @@ def attach_rollback_explanations(overview, data_dir):
                     else:
                         by_execution.setdefault(d.get('execution_id'), []).append((event, d))
     if order_path.exists():
-        with sqlite3.connect(order_path.resolve().as_uri() + '?mode=ro', uri=True, timeout=2) as db:
+        with closing(sqlite3.connect(order_path.resolve().as_uri() + '?mode=ro', uri=True, timeout=2)) as db, db:
             for start in range(0, len(rows), 150):
                 ids = [r['id'] + suffix for r in rows[start:start + 150] for suffix in ('-v', '-l')]
                 for venue, client, raw, result in db.execute(

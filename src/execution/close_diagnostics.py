@@ -1,4 +1,5 @@
 """Best-effort close snapshots, isolated from durable order-intent writes."""
+from contextlib import closing
 import atexit
 import json
 import math
@@ -76,7 +77,7 @@ class DiagnosticWriter:
             raise OSError('diagnostic directory unavailable')
         if table not in ('close_decisions', 'entry_observations'):
             raise ValueError('unknown diagnostic table')
-        with sqlite3.connect(path, timeout=.05) as db:
+        with closing(sqlite3.connect(path, timeout=.05)) as db, db:
             db.execute('PRAGMA journal_mode=WAL')
             db.execute('PRAGMA synchronous=NORMAL')
             db.execute('CREATE TABLE IF NOT EXISTS '+table+' ('
@@ -152,7 +153,7 @@ def read_close_decisions(path, position_ids, limit=4):
     if not path.exists():
         return {}
     result = {}
-    with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=.05) as db:
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=.05)) as db, db:
         for position_id in set(position_ids):
             rows = db.execute('SELECT detail FROM close_decisions WHERE position_id=? '
                               'ORDER BY id DESC LIMIT ?', (position_id, limit)).fetchall()

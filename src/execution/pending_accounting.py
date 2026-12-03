@@ -1,4 +1,5 @@
 """Small, optional accounting reads; never acquire the trading runtime lock."""
+from contextlib import closing
 import json
 import sqlite3
 from pathlib import Path
@@ -36,7 +37,7 @@ def read_allowed(root):
         journal = root / 'data/execution_orders.sqlite'
         if not journal.exists():
             return False
-        with sqlite3.connect(journal.resolve().as_uri() + '?mode=ro', uri=True, timeout=.1) as db:
+        with closing(sqlite3.connect(journal.resolve().as_uri() + '?mode=ro', uri=True, timeout=.1)) as db, db:
             for status, result in db.execute("SELECT state,result FROM orders WHERE state IN ('submitting','unknown') LIMIT 20"):
                 if status == 'submitting' or json.loads(result or '{}').get('confirmed') is not True:
                     return False
