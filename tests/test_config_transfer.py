@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 
 from dotenv import dotenv_values
@@ -196,7 +197,7 @@ class ConfigTransferTests(unittest.TestCase):
         state.write_text('corrupt')
         self.assertTrue(transfer.pending_state(self.root))
         state.unlink()
-        with sqlite3.connect(data/'execution_orders.sqlite') as db:
+        with closing(sqlite3.connect(data/'execution_orders.sqlite')) as db, db:
             db.execute('CREATE TABLE orders(state TEXT)')
             db.execute("INSERT INTO orders VALUES('unknown')")
         self.assertTrue(transfer.pending_state(self.root))

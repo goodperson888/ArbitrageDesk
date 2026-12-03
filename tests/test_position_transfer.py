@@ -5,6 +5,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -173,7 +174,7 @@ class PositionTransferTests(unittest.TestCase):
         bundle = self.bundle()
         self.assertEqual([row['detail']['order_id'] for row in bundle['trading']['events']],
                          ['both-linked', 'exec-only'])
-        with sqlite3.connect(history.path) as db:
+        with closing(sqlite3.connect(history.path)) as db, db:
             db.execute('CREATE TEMP TABLE transfer_ids(id PRIMARY KEY)')
             db.execute("INSERT INTO transfer_ids VALUES('original')")
             sql = position_transfer._event_export_sql(db, '?')
@@ -184,12 +185,12 @@ class PositionTransferTests(unittest.TestCase):
     def test_event_export_reads_old_stores_without_creating_indexes(self):
         history = TradeHistory(self.root/'data/hedge_events.sqlite')
         history.append('order_receipt', position_id='original', order_id='old-receipt')
-        with sqlite3.connect(history.path) as db:
+        with closing(sqlite3.connect(history.path)) as db, db:
             db.execute('DROP INDEX idx_events_position_id')
             db.execute('DROP INDEX idx_events_execution_id')
         rows = self.bundle()['trading']['events']
         self.assertEqual([row['detail']['order_id'] for row in rows], ['old-receipt'])
-        with sqlite3.connect(history.path) as db:
+        with closing(sqlite3.connect(history.path)) as db:
             names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         self.assertNotIn('idx_events_position_id', names)
         self.assertNotIn('idx_events_execution_id', names)

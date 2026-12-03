@@ -37,7 +37,7 @@ class StrategyPreviewTests(unittest.TestCase):
 
     def test_preview_is_read_only_filters_stale_history_and_preserves_frozen_target(self):
         now=int(time.time());route='arcus->lighter'
-        with closing(self.history._connect()) as db,db:
+        with self.history._connect() as db:
             db.executemany('INSERT INTO observations VALUES(?,?,?,?,?,?,?,?,?,?)',[
                 ('SUI-PERP',now-i,route,'arcus','lighter',float(i),age,age,0,None)
                 for i,age in [(1,0),(2,6),(3,0)]])

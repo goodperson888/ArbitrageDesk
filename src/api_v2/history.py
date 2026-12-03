@@ -10,6 +10,7 @@ import sqlite3
 import math
 import threading
 import time
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -109,8 +110,12 @@ class MultiVenueHistory:
             if page_count > 0 and freelist > 1000 and freelist / page_count > 0.20:
                 db.execute("VACUUM")
 
+    @contextmanager
     def _connect(self):
-        return sqlite3.connect(self.path, timeout=5)
+        # A sqlite Connection context commits/rolls back but does not close.
+        # Release file handles explicitly, including on Windows and failures.
+        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+            yield db
 
     @staticmethod
     def pair_key(buy_venue: str, sell_venue: str) -> str:

@@ -64,6 +64,8 @@ class WebTests(unittest.TestCase):
         self.client = web.app.test_client()
 
     def tearDown(self):
+        from src.api_v2.center_statistics import close_service
+        close_service(web.strategy.market_history)
         for p in reversed(self.patches): p.stop()
         self.temp.cleanup()
 

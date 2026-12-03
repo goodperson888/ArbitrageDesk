@@ -40,7 +40,8 @@ SCOPES = {
                  'test_maintenance.py', 'test_release_info.py'),
     'delivery': ('test_platform_support.py', 'test_config_transfer.py', 'test_position_transfer.py',
                  'test_transfer_timezones.py', 'test_diagnostics.py', 'test_maintenance.py',
-                 'test_release_info.py', 'test_read_gateway.py', 'test_proxy_read_recovery.py'),
+                 'test_release_info.py', 'test_history_availability.py',
+                 'test_read_gateway.py', 'test_proxy_read_recovery.py'),
     'full': ('test_*.py', 'test_*.js'),
 }
 

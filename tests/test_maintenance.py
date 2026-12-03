@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -21,7 +22,7 @@ class MaintenanceTests(unittest.TestCase):
     def database(self, rows):
         path = self.root / 'data/hedge_events.sqlite'
         path.parent.mkdir()
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.execute('CREATE TABLE events(id INTEGER PRIMARY KEY, timestamp TEXT, event TEXT, detail TEXT)')
             db.executemany('INSERT INTO events VALUES(?,?,?,?)', rows)
         return path
@@ -74,7 +75,7 @@ class MaintenanceTests(unittest.TestCase):
         path = self.database(rows)
         cursor, count, complete = archive_diagnostics(self.root, now=datetime(2026, 12, 3, tzinfo=timezone.utc))
         self.assertEqual((cursor, count, complete), (7, 1, True))
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db:
             self.assertEqual([row[0] for row in db.execute('SELECT id FROM events')], [2, 3, 4, 5, 6, 7])
         archive, = (self.root / 'logs/diagnostic-archive').glob('*.gz')
         with gzip.open(archive, 'rt', encoding='utf-8') as stream:
@@ -87,7 +88,7 @@ class MaintenanceTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 archive_diagnostics(self.root)
         self.assertEqual(list((self.root / 'logs/diagnostic-archive').glob('*.gz')), [])
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM events').fetchone()[0], 1)
             db.execute('BEGIN EXCLUSIVE')
             with self.assertRaises(sqlite3.OperationalError):

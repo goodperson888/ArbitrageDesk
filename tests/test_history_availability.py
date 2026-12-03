@@ -21,6 +21,21 @@ class HistoryAvailabilityTests(unittest.TestCase):
             db.execute('INSERT INTO observations VALUES(?,?,?,?,?,?,?,?,?,?)',
                        (symbol, self.now-days*DAY, buy+'->'+sell, buy, sell, value, 0, 0, 1, None))
 
+    def test_history_releases_connection_on_success_and_failure_without_waiting_for_gc(self):
+        self.add(1)
+        with self.store._connect() as connection:
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM observations').fetchone()[0], 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            connection.execute('SELECT 1')
+        with self.assertRaisesRegex(RuntimeError, 'fixture'):
+            with self.store._connect() as failed:
+                failed.execute('DELETE FROM observations')
+                raise RuntimeError('fixture')
+        with self.assertRaises(sqlite3.ProgrammingError):
+            failed.execute('SELECT 1')
+        with self.store._connect() as connection:
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM observations').fetchone()[0], 1)
+
     def read(self, **kwargs):
         with patch('src.web.history_availability.time.time', return_value=self.now):
             return history_availability(self.path, 'GME-PERP', **kwargs)
